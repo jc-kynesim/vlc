@@ -16,6 +16,21 @@
 #endif
 #define HAS_DRMPRIME 1
 
+// VAAPI surfaces are imported as dmabufs with vaExportSurfaceHandle which
+// needs libva >= 1.1
+#ifndef HAVE_VAAPI_DRM
+#define HAVE_VAAPI_DRM 0
+#endif
+#if HAVE_VAAPI_DRM
+#include <va/va.h>
+#if VA_CHECK_VERSION(1, 1, 0)
+#define HAS_VAAPI 1
+#endif
+#endif
+#ifndef HAS_VAAPI
+#define HAS_VAAPI 0
+#endif
+
 #include <stdint.h>
 
 #include <vlc_common.h>
@@ -70,6 +85,17 @@ plane_t drmu_fb_vlc_plane(drmu_fb_t * const dfb, const unsigned int plane_n);
 
 #if HAS_ZC_CMA
 drmu_fb_t * drmu_fb_vlc_new_pic_cma_attach(drmu_env_t * const du, picture_t * const pic);
+#endif
+
+#if HAS_VAAPI
+// Create a new fb from a VLC VAAPI opaque picture.
+// Picture is held reffed by the fb until the fb is deleted
+drmu_fb_t * drmu_fb_vlc_new_pic_vaapi_attach(drmu_env_t * const du, picture_t * const pic);
+
+// Create a new fb from a raw VAAPI surface. Nothing is held so the caller
+// must ensure that the surface outlives the fb. Intended for testing that
+// VAAPI surfaces can be imported & displayed.
+drmu_fb_t * drmu_fb_vlc_new_vaapi_surface(drmu_env_t * const du, VADisplay dpy, const VASurfaceID surface);
 #endif
 
 // Copy properties like colour_space, hdr_metadata into the fb

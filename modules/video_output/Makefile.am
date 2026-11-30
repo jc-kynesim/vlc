@@ -225,6 +225,13 @@ if HAVE_MMAL
 libdrm_vout_plugin_la_CFLAGS += -DHAS_ZC_CMA=1
 libdrm_vout_plugin_la_SOURCES += hw/mmal/mmal_cma_pic.h
 endif
+if HAVE_VAAPI
+if HAVE_VAAPI_DRM
+libdrm_vout_plugin_la_SOURCES += hw/vaapi/vlc_vaapi.c hw/vaapi/vlc_vaapi.h
+libdrm_vout_plugin_la_CFLAGS += $(LIBVA_CFLAGS) $(LIBVA_DRM_CFLAGS) -DHAVE_VAAPI_DRM=1
+libdrm_vout_plugin_la_LIBADD += $(LIBVA_LIBS) $(LIBVA_DRM_LIBS)
+endif
+endif
 if HAVE_DRM
 vout_LTLIBRARIES += libdrm_vout_plugin.la
 BUILT_SOURCES += $(nodist_libdrm_vout_plugin_la_SOURCES)
