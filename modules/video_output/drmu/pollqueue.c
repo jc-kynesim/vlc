@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/eventfd.h>
 
@@ -66,9 +67,6 @@ struct pollqueue {
         void (*post)(void *v, short revents);
         void *v;
     } prepost;
-
-    void (* exit_fn)(void * v);
-    void * exit_v;
 
     // On thread exit do not detach - counted value allows us to cope with
     // multiple simultainious finish calls. Only poked from poll_thread so
@@ -139,7 +137,7 @@ int pollqueue_timer_once(struct pollqueue *const pq,
 {
     struct polltask * const pt = polltask_new2(pq, -1, 0, fn, v, POLLTASK_FLAG_ONCE);
     if (pt == NULL)
-        return -EINVAL;
+        return -ENOMEM;
     pollqueue_add_task(pt, timeout_ms);
     return 0;
 }
@@ -164,6 +162,12 @@ static void pollqueue_rem_task(struct pollqueue *const pq, struct polltask *cons
         pq->tail = pt->prev;
     pt->next = NULL;
     pt->prev = NULL;
+}
+
+// Is pt currently linked into pq's list? Call with lock held.
+static bool polltask_is_queued(const struct pollqueue *const pq, const struct polltask *const pt)
+{
+    return pt->prev != NULL || pq->head == pt;
 }
 
 static void polltask_free(struct polltask * const pt)
@@ -295,6 +299,7 @@ void pollqueue_add_task(struct polltask *const pt, const int timeout)
 static void *poll_thread(void *v)
 {
     struct pollqueue *const pq = v;
+    bool poll_failed = false;
 
     pthread_mutex_lock(&pq->lock);
     do {
@@ -353,17 +358,36 @@ static void *poll_thread(void *v)
             rv = poll(a, npoll + (a[npoll].fd != -1), timeout);
         } while (rv == -1 && errno == EINTR);
 
+        if (rv == -1) {
+            // There is no safe way of exiting here as users still hold
+            // refs to the Q and its tasks, so carry on round the loop without
+            // dispatching anything. This keeps task delete, finish etc.
+            // working and we recover if the error clears.
+
+            // Only log the first of a run of failures
+            if (!poll_failed)
+                request_log("Poll error: %s\n", strerror(errno));
+            poll_failed = true;
+
+            // revents are not valid and poll didn't wait so timeouts
+            // can't be assumed to have expired
+            for (i = 0; i <= npoll; ++i)
+                a[i].revents = 0;
+            timeout0 = 0;
+
+            // Avoid busy looping
+            usleep(10 * 1000);
+        }
+        else {
+            poll_failed = false;
+        }
+
         // Only do timeouts if nothing polled
         if (rv > 0)
             timeout0 = 0;
 
         if (prepost.post)
             prepost.post(prepost.v, a[npoll].revents);
-
-        if (rv == -1) {
-            request_log("Poll error: %s\n", strerror(errno));
-            goto fail_unlocked;
-        }
 
         pthread_mutex_lock(&pq->lock);
         /* Prodding in this loop is pointless and might lead to
@@ -402,11 +426,18 @@ static void *poll_thread(void *v)
                 pt->fn(pt->v, r);
 
                 pthread_mutex_lock(&pq->lock);
-                if (pt->state == POLLTASK_Q_KILL)
+                if (pt->state == POLLTASK_Q_KILL) {
+                    // May have been requeued by the callback before the kill
+                    if (polltask_is_queued(pq, pt))
+                        pollqueue_rem_task(pq, pt);
                     polltask_dead(pt);
+                }
                 else if (pt->state == POLLTASK_RUN_KILL ||
-                    (pt->flags & POLLTASK_FLAG_ONCE) != 0)
+                    (pt->flags & POLLTASK_FLAG_ONCE) != 0) {
+                    if (polltask_is_queued(pq, pt))
+                        pollqueue_rem_task(pq, pt);
                     polltask_kill(pt);
+                }
                 else if (pt->state == POLLTASK_RUNNING)
                     pt->state = POLLTASK_UNQUEUED;
             }
@@ -421,7 +452,6 @@ static void *poll_thread(void *v)
             pt->state = POLLTASK_EXIT;
     }
     pthread_mutex_unlock(&pq->lock);
-fail_unlocked:
 
     {
         struct polltask *pt = pq->head;
@@ -429,7 +459,7 @@ fail_unlocked:
         pthread_cond_destroy(&pq->cond);
         pthread_mutex_destroy(&pq->lock);
         close(pq->prod_fd);
-        if (!pq->join_req != 0)
+        if (pq->join_req == 0)
             pthread_detach(pthread_self());
         free(pq);
 
@@ -601,6 +631,10 @@ pollqueue_finish_timeout(struct pollqueue **const ppq, int timeout_ms)
     if (!pq)
         return 0;
 
+    // Cannot wait for our own thread to terminate
+    if (am_in_thread(pq))
+        return -EDEADLK;
+
     ft.timed_out = false;
     ft.timeout_ms = timeout_ms;
     ft.pq = pq;
@@ -637,13 +671,13 @@ pollqueue_finish_timeout(struct pollqueue **const ppq, int timeout_ms)
     return 0;
 }
 
-void
+int
 pollqueue_finish(struct pollqueue **const ppq)
 {
     // Whilst it is possible to write a simpler non-timeout version
     // of the finish code it is a better idea to keep the code common
     // given that performance is not important.
-    pollqueue_finish_timeout(ppq, -1);
+    return pollqueue_finish_timeout(ppq, -1);
 }
 
 //----------------------------------------------------------------------------
@@ -686,6 +720,7 @@ struct exit_env_ss {
 static void exit_cb(void * v, short revents)
 {
     struct exit_env_ss * ee = v;
+    (void)revents; // Avoid unused warning if NDEBUG
     assert(revents == -1);
 
     ee->fn(ee->v);

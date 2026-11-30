@@ -6,6 +6,7 @@
 #include "drmu_fmts.h"
 #include "drmu_fourcc.h"
 #include "drmu_log.h"
+#include "drmu_props.h"
 
 #include <pthread.h>
 
@@ -13,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -69,28 +71,6 @@ retry_alloc_u32(uint32_t ** const pp, uint32_t * const palloc_count, uint32_t co
     *palloc_count = new_count;
     return 1;
 }
-
-//----------------------------------------------------------------------------
-//
-// propinfo
-
-typedef struct drmu_propinfo_s {
-    uint64_t val;
-    struct drm_mode_get_property prop;
-} drmu_propinfo_t;
-
-static uint64_t
-propinfo_val(const drmu_propinfo_t * const pi)
-{
-    return pi == NULL ? 0 : pi->val;
-}
-
-static uint32_t
-propinfo_prop_id(const drmu_propinfo_t * const pi)
-{
-    return pi == NULL ? 0 : pi->prop.prop_id;
-}
-
 
 //----------------------------------------------------------------------------
 //
@@ -153,17 +133,17 @@ drmu_blob_ref(drmu_blob_t * const blob)
 const void *
 drmu_blob_data(const drmu_blob_t * const blob)
 {
-    return blob->data;
+    return blob == NULL ? NULL : blob->data;
 }
 
 size_t
 drmu_blob_len(const drmu_blob_t * const blob)
 {
-    return blob->len;
+    return blob == NULL ? 0 : blob->len;
 }
 
-drmu_blob_t *
-drmu_blob_new(drmu_env_t * const du, const void * const data, const size_t len)
+static drmu_blob_t *
+blob_create(drmu_env_t * const du, void * data, const size_t len)
 {
     int rv;
     drmu_blob_t * blob = calloc(1, sizeof(*blob));
@@ -175,16 +155,12 @@ drmu_blob_new(drmu_env_t * const du, const void * const data, const size_t len)
 
     if (blob == NULL) {
         drmu_err(du, "%s: Unable to alloc blob", __func__);
+        free(data);
         return NULL;
     }
     blob->du = du;
-
-    if ((blob->data = malloc(len)) == NULL) {
-        drmu_err(du, "%s: Unable to alloc blob data", __func__);
-        goto fail;
-    }
+    blob->data = data;
     blob->len = len;
-    memcpy(blob->data, data, len);
 
     if ((rv = drmu_ioctl(du, DRM_IOCTL_MODE_CREATEPROPBLOB, &cblob)) != 0) {
         drmu_err(du, "%s: Unable to create blob: data=%p, len=%zu: %s", __func__,
@@ -199,6 +175,20 @@ drmu_blob_new(drmu_env_t * const du, const void * const data, const size_t len)
 fail:
     blob_free(blob);
     return NULL;
+}
+
+drmu_blob_t *
+drmu_blob_new(drmu_env_t * const du, const void * const data, const size_t len)
+{
+    void * bdata = malloc(len);
+
+    if (bdata == NULL) {
+        drmu_err(du, "%s: Unable to alloc %zu blob data", __func__, len);
+        return NULL;
+    }
+    memcpy(bdata, data, len);
+
+    return blob_create(du, bdata, len);
 }
 
 int
@@ -264,10 +254,20 @@ drmu_blob_copy_id(drmu_env_t * const du, uint32_t blob_id)
     drmu_blob_t * blob = NULL;
 
     if (blob_data_read(du, blob_id, &data, &len) == 0)
-        blob = drmu_blob_new(du, data, len);  // * This copies data - could just get it to take the malloc
+        blob = blob_create(du, data, len);
 
-    free(data);
     return blob;
+}
+
+static drmu_blob_t *
+blob_new_props_name(drmu_env_t * const du, const drmu_props_t * const props, const char * const name)
+{
+    const drmu_propinfo_t * pi = drmu_props_name_to_propinfo(props, name);
+
+    if (pi == NULL)
+        return NULL;
+
+    return drmu_blob_copy_id(du, drmu_propinfo_val(pi));
 }
 
 static void
@@ -357,12 +357,42 @@ drmu_prop_enum_value(const drmu_prop_enum_t * const pen, const char * const name
     return NULL;
 }
 
+const char *
+drmu_prop_enum_value_name(const drmu_prop_enum_t * const pen, const uint64_t val)
+{
+    unsigned int i;
+
+    if (pen == NULL)
+        return NULL;
+
+    for (i = 0; i != pen->n; ++i)
+        if (pen->enums[i].value == val)
+            return pen->enums[i].name;
+    return NULL;
+}
+
 uint64_t
 drmu_prop_bitmask_value(const drmu_prop_enum_t * const pen, const char * const name)
 {
     const uint64_t *const p = drmu_prop_enum_value(pen, name);
     return p == NULL || *p >= 64 || (pen->flags & DRM_MODE_PROP_BITMASK) == 0 ?
         (uint64_t)0 : (uint64_t)1 << *p;
+}
+
+int
+drmu_prop_enum_n(const drmu_prop_enum_t * const pen, unsigned int n, uint64_t *pVal, const char **pName)
+{
+    *pVal = 0;
+    *pName = "<none>";
+
+    if (pen == NULL)
+        return -EINVAL;
+    if (n >= pen->n)
+        return -ENOENT;
+
+    *pVal = pen->enums[n].value;
+    *pName = pen->enums[n].name;
+    return 0;
 }
 
 uint32_t
@@ -663,8 +693,8 @@ drmu_prop_object_unref(drmu_prop_object_t ** ppobj)
 drmu_prop_object_t *
 drmu_prop_object_new_propinfo(drmu_env_t * const du, const uint32_t obj_id, const drmu_propinfo_t * const pi)
 {
-    const uint64_t val = propinfo_val(pi);
-    const uint32_t prop_id = propinfo_prop_id(pi);
+    const uint64_t val = drmu_propinfo_val(pi);
+    const uint32_t prop_id = drmu_propinfo_id(pi);
 
     if (obj_id == 0 || prop_id == 0)
         return NULL;
@@ -818,7 +848,7 @@ drmu_bo_mmap(const drmu_bo_t * const bo, const size_t length, const int prot, co
         if ((map_ptr = mmap(NULL, length, prot, flags,
                             drmu_fd(du), map_dumb.offset)) == MAP_FAILED) {
             drmu_err(du, "%s: mmap failed (size=%#zx, fd=%d, off=%#"PRIx64"): %s", __func__,
-                     length, drmu_fd(du), map_dumb.offset, strerror(errno));
+                     length, drmu_fd(du), (uint64_t)map_dumb.offset, strerror(errno));
             return NULL;
         }
     }
@@ -932,7 +962,7 @@ drmu_bo_new_fd(drmu_env_t *const du, const int fd)
     pthread_mutex_lock(&boe->lock);
 
     if ((rv = drmu_ioctl(du, DRM_IOCTL_PRIME_FD_TO_HANDLE, &ph)) != 0) {
-        drmu_err(du, "Failed to convert fd %d to BO: %s", __func__, fd, strerror(-rv));
+        drmu_err(du, "%s: Failed to convert fd %d to BO: %s", __func__, fd, strerror(-rv));
         goto unlock;
     }
 
@@ -1015,17 +1045,9 @@ typedef struct drmu_fb_s {
     drmu_rect_t active;     // Area that was asked for inside the buffer; pixels
     drmu_rect_t crop;       // Cropping inside that; fractional pels (16.16, 16.16)
 
-    struct {
-        int fd;
+    drmu_buf_t * dbufs[4];  // Buffer objects
 
-        drmu_bo_t * bo;
-
-        void * map_ptr;
-        size_t map_size;
-        size_t map_pitch;
-    } objects[4];
-
-    int8_t layer_obj[4];
+    int8_t layer_obj[4];    // Index into dbufs per layer
 
     unsigned int orientation;  // Orientation of FB i.e. inverse of rot to 0
     drmu_color_encoding_t color_encoding; // Assumed to be constant strings that don't need freeing
@@ -1097,6 +1119,7 @@ drmu_fb_int_free(drmu_fb_t * const dfb)
         if (drmu_fb_out_fence_wait(dfb, 500) == 0) {
             drmu_err(du, "Out fence stuck in FB free");
             close(dfb->fence_fd);
+            dfb->fence_fd = -1;
         }
     }
 
@@ -1107,14 +1130,8 @@ drmu_fb_int_free(drmu_fb_t * const dfb)
     if (dfb->fb.fb_id != 0)
         drmu_ioctl(du, DRM_IOCTL_MODE_RMFB, &dfb->fb.fb_id);
 
-    for (i = 0; i != 4; ++i) {
-        if (dfb->objects[i].map_ptr != NULL)
-            munmap(dfb->objects[i].map_ptr, dfb->objects[i].map_size);
-        drmu_bo_unref(&dfb->objects[i].bo);
-        if (dfb->objects[i].fd != -1)
-            close(dfb->objects[i].fd);
-    }
-
+    for (i = 0; i != 4; ++i)
+        drmu_buf_unref(dfb->dbufs + i);
 
     // Call on_delete last so we have stopped using anything that might be
     // freed by it
@@ -1202,13 +1219,16 @@ void *
 drmu_fb_data(const drmu_fb_t *const dfb, const unsigned int layer)
 {
     int obj_idx;
+    uint8_t * ptr;
+
     if (layer >= 4)
         return NULL;
     obj_idx = dfb->layer_obj[layer];
     if (obj_idx < 0)
         return NULL;
-    return (dfb->objects[obj_idx].map_ptr == NULL) ? NULL :
-        (uint8_t * )dfb->objects[obj_idx].map_ptr + dfb->fb.offsets[layer];
+
+    ptr = drmu_buf_mmap(dfb->dbufs[obj_idx]);
+    return (ptr == NULL) ? NULL : ptr + dfb->fb.offsets[layer];
 }
 
 drmu_bo_t *
@@ -1220,7 +1240,7 @@ drmu_fb_bo(const drmu_fb_t * const dfb, const unsigned int layer)
     obj_idx = dfb->layer_obj[layer];
     if (obj_idx < 0)
         return NULL;
-    return dfb->objects[obj_idx].bo;
+    return drmu_buf_bo(dfb->dbufs[obj_idx]);
 }
 
 uint32_t
@@ -1327,30 +1347,36 @@ drmu_fb_int_on_delete_set(drmu_fb_t *const dfb, drmu_fb_on_delete_fn fn, void * 
 }
 
 void
+drmu_fb_int_buf_set(drmu_fb_t *const dfb, const unsigned int obj_idx, struct drmu_buf_s * const dbuf)
+{
+    drmu_buf_unref(&dfb->dbufs[obj_idx]);
+    dfb->dbufs[obj_idx] = dbuf;
+}
+
+void
 drmu_fb_int_bo_set(drmu_fb_t *const dfb, const unsigned int obj_idx, drmu_bo_t * const bo)
 {
-    dfb->objects[obj_idx].bo = bo;
+    drmu_buf_bo_set(dfb->dbufs[obj_idx], bo);
 }
 
 void
 drmu_fb_int_fd_set(drmu_fb_t *const dfb, const unsigned int obj_idx, const int fd)
 {
-    dfb->objects[obj_idx].fd = fd;
+    drmu_buf_fd_set(dfb->dbufs[obj_idx], fd);
 }
 
 void
 drmu_fb_int_mmap_set(drmu_fb_t *const dfb, const unsigned int obj_idx, void * const buf, const size_t size, const size_t pitch)
 {
-    dfb->objects[obj_idx].map_ptr = buf;
-    dfb->objects[obj_idx].map_size = size;
-    dfb->objects[obj_idx].map_pitch = pitch;
+    (void)pitch;
+    drmu_buf_mmap_set(dfb->dbufs[obj_idx], buf, size);
 }
 
 void
 drmu_fb_int_layer_mod_set(drmu_fb_t *const dfb, unsigned int i, unsigned int obj_idx, uint32_t pitch, uint32_t offset, uint64_t modifier)
 {
     dfb->layer_obj[i] = obj_idx;
-    dfb->fb.handles[i] = drmu_bo_handle(dfb->objects[obj_idx].bo);
+    dfb->fb.handles[i] = drmu_bo_handle(drmu_buf_bo(dfb->dbufs[obj_idx]));
     dfb->fb.pitches[i] = pitch;
     dfb->fb.offsets[i] = offset;
     // We should be able to have "invalid" modifiers and not set the flag
@@ -1374,7 +1400,8 @@ drmu_fb_int_make(drmu_fb_t *const dfb)
                      dfb->fb.modifier[0] == DRM_FORMAT_MOD_LINEAR) ? 0 : DRM_MODE_FB_MODIFIERS;
 
     if ((rv = drmu_ioctl(du, DRM_IOCTL_MODE_ADDFB2, &dfb->fb)) != 0)
-        drmu_err(du, "AddFB2 failed: %s", strerror(-rv));
+        drmu_err(du, "AddFB2 failed fmt %s/%#"PRIx64": %s",
+                 drmu_log_fourcc(dfb->fb.pixel_format), (uint64_t)dfb->fb.modifier[0], strerror(-rv));
     return rv;
 }
 
@@ -1447,12 +1474,20 @@ drmu_fb_int_alloc(drmu_env_t * const du)
 
     dfb->du = du;
     dfb->chroma_siting = DRMU_CHROMA_SITING_UNSPECIFIED;
-    for (unsigned int i = 0; i != 4; ++i)
-        dfb->objects[i].fd = -1;
+
     for (unsigned int i = 0; i != 4; ++i)
         dfb->layer_obj[i] = -1;
     dfb->fence_fd = -1;
+
+    for (unsigned int i = 0; i != 4; ++i)
+        if ((dfb->dbufs[i] = drmu_buf_new_fake()) == NULL)
+            goto fail;
+
     return dfb;
+
+fail:
+    drmu_fb_int_free(dfb);
+    return NULL;
 }
 
 // Bits per pixel on plane 0
@@ -1478,18 +1513,21 @@ static int
 fb_sync(drmu_fb_t * const dfb, unsigned int flags)
 {
     unsigned int i;
+    int rv;
+    // DMA_BUF_SYNC_START is 0 so test for !END
+    const bool is_start = (flags & DMA_BUF_SYNC_END) == 0;
+
     for (i = 0; i != 4; ++i) {
-        if (dfb->objects[i].fd != -1 && dfb->objects[i].map_ptr != NULL) {
-            struct dma_buf_sync sync = {
-                .flags = flags
-            };
-            while (ioctl(dfb->objects[i].fd, DMA_BUF_IOCTL_SYNC, &sync) == -1) {
-                const int err = errno;
-                if (errno == EINTR)
-                    continue;
-                drmu_debug(dfb->du, "%s: ioctl failed: flags=%#x\n", __func__, flags);
-                return -err;
-            }
+        // Mapping is lazy and sync only acts on mapped buffers so force the
+        // map on start, otherwise a start before the first drmu_fb_data()
+        // would be skipped leaving an unpaired end. Buffers that cannot be
+        // mapped return NULL here and their sync remains a no-op.
+        if (is_start)
+            (void)drmu_buf_mmap(dfb->dbufs[i]);
+
+        if ((rv = drmu_buf_sync(dfb->dbufs[i], flags)) != 0) {
+            drmu_debug(dfb->du, "%s: buf sync failed: flags=%#x\n", __func__, flags);
+            return rv;
         }
     }
     return 0;
@@ -1602,26 +1640,390 @@ atomic_fb_add_out_fence(drmu_atomic_t * const da, const uint32_t obj_id, const u
     return rv;
 }
 
+// Number of rows in plane n of a frame of height h
+static inline unsigned int
+fb_plane_rows(const drmu_fmt_info_t * const f, const unsigned int n, const unsigned int h)
+{
+    const unsigned int hdiv = drmu_fmt_info_hdiv(f, n);
+    return (h + hdiv - 1) / hdiv;
+}
+
 // For allocation purposes given fb_pixel bits how tall
 // does the frame have to be to fit all planes if constant width
+// Each plane has its row count rounded up and a pitch of the plane 0 pitch
+// divided by its wdiv so the planes may sum to a fractional number of
+// plane 0 rows - round the total up.
 static unsigned int
 fb_total_height(const drmu_fb_t * const dfb, const unsigned int h)
 {
     unsigned int i;
     const drmu_fmt_info_t *const f = dfb->fmt_info;
-    unsigned int t = 0;
-    unsigned int h0 = h * drmu_fmt_info_wdiv(f, 0);
     const unsigned int c = drmu_fmt_info_plane_count(f);
+    const unsigned int wdiv0 = drmu_fmt_info_wdiv(f, 0);
+    unsigned int k = 1;   // Common denominator
+    unsigned int t = 0;   // Total in units of 1/k rows
 
     for (i = 0; i != c; ++i)
-        t += h0 / (drmu_fmt_info_hdiv(f, i) * drmu_fmt_info_wdiv(f, i));
+        k *= drmu_fmt_info_wdiv(f, i);
 
-    return t;
+    for (i = 0; i != c; ++i)
+        t += fb_plane_rows(f, i, h) * wdiv0 * (k / drmu_fmt_info_wdiv(f, i));
+
+    return (t + k - 1) / k;
+}
+
+// A container for all the sorts of backing buffer
+
+struct drmu_benv_s {
+    bool is_static;
+    atomic_int ref_count;
+
+    const drmu_fb_alloc_fns_t * fns;
+    void * fn_v;
+};
+
+static void
+benv_free(drmu_benv_t * benv)
+{
+    benv->fns->env_free(benv->fn_v);
+    free(benv);
+}
+
+void
+drmu_benv_unref(drmu_benv_t ** const ppBenv)
+{
+    drmu_benv_t * const benv = *ppBenv;
+
+    if (benv == NULL)
+        return;
+    *ppBenv = NULL;
+
+    if (benv->is_static || atomic_fetch_sub(&benv->ref_count, 1) != 0)
+        return;
+
+    benv_free(benv);
+}
+
+drmu_benv_t *
+drmu_benv_ref(drmu_benv_t * const benv)
+{
+    if (benv == NULL)
+        return NULL;
+
+    if (!benv->is_static)
+        atomic_fetch_add(&benv->ref_count, 1);
+    return benv;
+}
+
+drmu_benv_t *
+drmu_benv_new(drmu_env_t * const du, const drmu_fb_alloc_fns_t * const fns, void * const fn_v)
+{
+    drmu_benv_t * benv = calloc(1, sizeof(*benv));
+    (void)du;
+
+    if (benv == NULL)
+        return NULL;
+
+    atomic_init(&benv->ref_count, 0);
+    benv->fns = fns;
+    benv->fn_v = fn_v;
+
+    return benv;
+}
+
+
+void *
+drmu_benv_alloc_buf_none(void * env, unsigned int bpp, unsigned int * pWidth, unsigned int *pHeight,
+                         unsigned int * pPitch, size_t * pSize)
+{
+    (void)env;
+    (void)bpp;
+    (void)pWidth;
+    (void)pHeight;
+    (void)pPitch;
+    (void)pSize;
+    return NULL;
+}
+
+void *
+drmu_benv_buf_mmap_none(void * buf, size_t size)
+{
+    (void)buf;
+    (void)size;
+    return NULL;
+}
+
+drmu_bo_t *
+drmu_benv_buf_bo_none(void * buf)
+{
+    (void)buf;
+    return NULL;
+}
+
+int
+drmu_benv_buf_fd_none(void * buf)
+{
+    (void)buf;
+    return -1;
+}
+
+int drmu_benv_sync_none(void * buf, int fd, void * map, size_t size, unsigned int flags)
+{
+    (void)buf;
+    (void)fd;
+    (void)map;
+    (void)size;
+    (void)flags;
+    return 0;
+}
+
+int drmu_benv_sync_fd(void * buf, int fd, void * map, size_t size, unsigned int flags)
+{
+    struct dma_buf_sync sync = {
+        .flags = flags
+    };
+
+    (void)buf;
+    (void)size;
+
+    if (fd == -1 || map == NULL)
+        return 0;
+
+    while (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) == -1)
+        if (errno != EINTR)
+            return -errno;
+
+    return 0;
+}
+
+void
+drmu_benv_rel_mmap_unmap(void * buf, void * map, size_t size)
+{
+    (void)buf;
+    munmap(map, size);
+}
+
+void
+drmu_benv_rel_bo_nop(void * buf, drmu_bo_t * bo)
+{
+    (void)buf;
+    (void)bo;
+}
+
+void
+drmu_benv_rel_bo_unref(void * buf, drmu_bo_t * bo)
+{
+    (void)buf;
+    drmu_bo_unref(&bo);
+}
+
+void
+drmu_benv_rel_fd_nop(void * buf, int fd)
+{
+    (void)buf;
+    (void)fd;
+}
+
+void
+drmu_benv_rel_fd_close(void * buf, int fd)
+{
+    (void)buf;
+    close(fd);
+}
+
+void
+drmu_benv_buf_free_none(void * v)
+{
+    (void)v;
+}
+
+void
+drmu_benv_env_free_none(void * v)
+{
+    (void)v;
+}
+
+static const drmu_fb_alloc_fns_t benv_fake_fns = {
+    .alloc_buf = drmu_benv_alloc_buf_none,
+    .buf_mmap  = drmu_benv_buf_mmap_none,
+    .buf_bo    = drmu_benv_buf_bo_none,
+    .buf_fd    = drmu_benv_buf_fd_none,
+
+    .sync      = drmu_benv_sync_fd,
+
+    .rel_mmap  = drmu_benv_rel_mmap_unmap,
+    .rel_bo    = drmu_benv_rel_bo_unref,
+    .rel_fd    = drmu_benv_rel_fd_close,
+
+    .buf_free  = drmu_benv_buf_free_none,
+    .env_free  = drmu_benv_env_free_none,
+};
+
+static const drmu_benv_t benv_fake_env = {
+    .is_static = true,
+    .fns = &benv_fake_fns,
+};
+
+// Need to cast away const so we can use this, but it should never actually
+// get changed
+static drmu_benv_t * const benv_fake = (drmu_benv_t *)&benv_fake_env;
+
+struct drmu_buf_s {
+    atomic_int ref_count;
+
+    drmu_benv_t * benv;
+    void * abuf;
+
+    int fd;
+    drmu_bo_t * bo;
+    void * map;
+    size_t size;
+    size_t pitch;
+};
+
+static void
+dbuf_free(drmu_buf_t * dbuf)
+{
+    drmu_buf_mmap_set(dbuf, NULL, 0);
+    drmu_buf_fd_set(dbuf, -1);
+    drmu_buf_bo_set(dbuf, NULL);
+
+    if (dbuf->abuf != NULL)
+        dbuf->benv->fns->buf_free(dbuf->abuf);
+
+    drmu_benv_unref(&dbuf->benv);
+    free(dbuf);
+}
+
+drmu_buf_t *
+drmu_buf_new_fake(void)
+{
+    drmu_buf_t * const dbuf = calloc(1, sizeof(*dbuf));
+
+    if (dbuf == NULL)
+        return NULL;
+
+    atomic_init(&dbuf->ref_count, 0);
+    dbuf->fd = -1;
+    dbuf->benv = benv_fake;
+    return dbuf;
+}
+
+drmu_buf_t *
+drmu_buf_new(drmu_benv_t * const benv,
+             unsigned int bpp, unsigned int * pWidth, unsigned int * pHeight,
+             unsigned int * pPitch)
+{
+    drmu_buf_t * const dbuf = drmu_buf_new_fake();
+
+    if (dbuf == NULL)
+        return NULL;
+
+    dbuf->benv = drmu_benv_ref(benv);
+    if ((dbuf->abuf = benv->fns->alloc_buf(benv->fn_v, bpp, pWidth, pHeight, pPitch, &dbuf->size)) == NULL)
+        goto fail;
+
+    return dbuf;
+
+fail:
+    dbuf_free(dbuf);
+    return NULL;
+}
+
+void
+drmu_buf_unref(drmu_buf_t ** ppDbuf)
+{
+    drmu_buf_t * const dbuf = *ppDbuf;
+
+    if (dbuf == NULL)
+        return;
+    *ppDbuf = NULL;
+
+    if (atomic_fetch_sub(&dbuf->ref_count, 1) != 0)
+        return;
+
+    dbuf_free(dbuf);
+}
+
+drmu_bo_t *
+drmu_buf_bo(drmu_buf_t * const dbuf)
+{
+    if (dbuf == NULL)
+        return NULL;
+
+    if (dbuf->bo == NULL)
+        dbuf->bo = dbuf->benv->fns->buf_bo(dbuf->abuf);
+    return dbuf->bo;
+}
+
+void
+drmu_buf_bo_set(drmu_buf_t * const dbuf, drmu_bo_t * const bo)
+{
+    if (dbuf->bo != NULL)
+        dbuf->benv->fns->rel_bo(dbuf->abuf, dbuf->bo);
+
+    dbuf->bo = bo;
+}
+
+int
+drmu_buf_fd(drmu_buf_t * const dbuf)
+{
+    if (dbuf == NULL)
+        return -1;
+
+    if (dbuf->fd == -1)
+        dbuf->fd = dbuf->benv->fns->buf_fd(dbuf->abuf);
+    return dbuf->fd;
+}
+
+void
+drmu_buf_fd_set(drmu_buf_t * const dbuf, const int fd)
+{
+    if (dbuf->fd != -1)
+        dbuf->benv->fns->rel_fd(dbuf->abuf, dbuf->fd);
+
+    dbuf->fd = fd;
+}
+
+void *
+drmu_buf_mmap(drmu_buf_t * const dbuf)
+{
+    if (dbuf == NULL)
+        return NULL;
+
+    if (dbuf->map == NULL)
+        dbuf->map = dbuf->benv->fns->buf_mmap(dbuf->abuf, dbuf->size);
+    return dbuf->map;
+}
+
+size_t
+drmu_buf_size(const drmu_buf_t * const dbuf)
+{
+    return dbuf->size;
+}
+
+void
+drmu_buf_mmap_set(drmu_buf_t * const dbuf, void * const map, const size_t size)
+{
+    if (dbuf->map != NULL)
+        dbuf->benv->fns->rel_mmap(dbuf->abuf, dbuf->map, dbuf->size);
+    dbuf->map = map;
+    dbuf->size = size;
+}
+
+int
+drmu_buf_sync(drmu_buf_t * const dbuf, const unsigned int flags)
+{
+    if (dbuf == NULL)
+        return 0;
+
+    return dbuf->benv->fns->sync(dbuf->abuf, dbuf->fd, dbuf->map, dbuf->size, flags);
 }
 
 drmu_fb_t *
-drmu_fb_new_dumb_multi(drmu_env_t * const du, uint32_t w, uint32_t h,
-                     const uint32_t format, const uint64_t mod, const bool multi)
+drmu_fb_new_alloc_multi(drmu_env_t * const du, drmu_benv_t * const benv,
+                        uint32_t w, uint32_t h,
+                        const uint32_t format, const uint64_t mod, const unsigned flags)
 {
     drmu_fb_t * const dfb = drmu_fb_int_alloc(du);
     uint32_t bpp;
@@ -1629,13 +2031,15 @@ drmu_fb_new_dumb_multi(drmu_env_t * const du, uint32_t w, uint32_t h,
     const uint32_t s30_cw = 128 / 4 * 3;
     unsigned int plane_count;
     const drmu_fmt_info_t * f;
+    const bool is_sand = (mod == DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(0));
+    const bool multi = (flags & DRMU_FB_ALLOC_FLAG_MULTI) != 0;
 
     if (dfb == NULL) {
         drmu_err(du, "%s: Alloc failure", __func__);
         return NULL;
     }
 
-    if (mod != DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(0))
+    if (!is_sand)
         w2 = w;
     else if (format == DRM_FORMAT_NV12)
         w2 = (w + 127) & ~127;
@@ -1660,42 +2064,39 @@ drmu_fb_new_dumb_multi(drmu_env_t * const du, uint32_t w, uint32_t h,
     for (unsigned int i = 0; i != plane_count; ++i) {
         const unsigned int wdiv = drmu_fmt_info_wdiv(f, i);
         const unsigned int hdiv = drmu_fmt_info_hdiv(f, i);
-        drmu_bo_t * bo;
-        void * map_ptr;
-
-        struct drm_mode_create_dumb dumb = {
-            .bpp = bpp,
-        };
+        drmu_buf_t * dbuf;
+        unsigned int bw;
+        unsigned int bh;
+        unsigned int bpitch = 0;
 
         if (!multi) {
-            dumb.height = fb_total_height(dfb, (h + 1) & ~1);
-            dumb.width = ((w2 + 31) & ~31) / wdiv;
+            bh = fb_total_height(dfb, (h + 1) & ~1);
+            bw = ((w2 + 31) & ~31) / wdiv;
         }
         else {
-            dumb.height = (h + hdiv - 1) / hdiv;
-            dumb.width = (w + wdiv - 1) / wdiv;
+            bh = (h + hdiv - 1) / hdiv;
+            bw = (w2 + wdiv - 1) / wdiv;
         }
 
-        if ((bo = drmu_bo_new_dumb(du, &dumb)) == NULL)
+        if ((dbuf = drmu_buf_new(benv, bpp, &bw, &bh, &bpitch)) == NULL)
             goto fail;
-        drmu_fb_int_bo_set(dfb, i, bo);
+        drmu_fb_int_buf_set(dfb, i, dbuf);
 
-        if ((map_ptr = drmu_bo_mmap(bo, (size_t)dumb.size,
-                               PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE)) == NULL)
-            goto fail;
-        drmu_fb_int_mmap_set(dfb, i, map_ptr, (size_t)dumb.size, dumb.pitch);
-
-        if (multi) {
-            drmu_fb_int_layer_mod_set(dfb, i, i, dumb.pitch, 0, mod);
+        if (multi && is_sand) {
+            // Modern sand is only a little better than legacy sand
+            drmu_fb_int_layer_mod_set(dfb, i, i, bh, 0, mod);
         }
-        else if (mod == DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(0)) {
+        else if (multi) {
+            drmu_fb_int_layer_mod_set(dfb, i, i, bpitch, 0, mod);
+        }
+        else if (is_sand) {
             // Cope with the joy that is legacy sand
             const uint64_t sand1_mod = DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(h * 3/2);
-            drmu_fb_int_layer_mod_set(dfb, 0, 0, dumb.pitch, 0, sand1_mod);
-            drmu_fb_int_layer_mod_set(dfb, 1, 0, dumb.pitch, h * 128, sand1_mod);
+            drmu_fb_int_layer_mod_set(dfb, 0, 0, bpitch, 0, sand1_mod);
+            drmu_fb_int_layer_mod_set(dfb, 1, 0, bpitch, h * 128, sand1_mod);
         }
         else {
-            const uint32_t pitch0 = dumb.pitch * wdiv;
+            const uint32_t pitch0 = bpitch * wdiv;
             const unsigned int c = drmu_fmt_info_plane_count(f);
             uint32_t t = 0;
 
@@ -1703,7 +2104,7 @@ drmu_fb_new_dumb_multi(drmu_env_t * const du, uint32_t w, uint32_t h,
             for (unsigned int layer = 0; layer != c; ++layer) {
                 const unsigned int wdiv2 = drmu_fmt_info_wdiv(f, layer);
                 drmu_fb_int_layer_mod_set(dfb, layer, 0, pitch0 / wdiv2, t, mod);
-                t += (pitch0 * h) / (drmu_fmt_info_hdiv(f, layer) * wdiv2);
+                t += (pitch0 / wdiv2) * fb_plane_rows(f, layer, h);
             }
         }
     }
@@ -1718,6 +2119,108 @@ drmu_fb_new_dumb_multi(drmu_env_t * const du, uint32_t w, uint32_t h,
 fail:
     drmu_fb_int_free(dfb);
     return NULL;
+}
+
+typedef struct fb_alloc_bo_env_s {
+    drmu_env_t * du;
+} fb_alloc_bo_env_t;
+
+typedef struct fb_alloc_bo_buf_s {
+    drmu_bo_t * bo;
+} fb_alloc_bo_buf_t;
+
+static void *
+fb_alloc_bo_alloc_buf(void * env, unsigned int bpp, unsigned int * pWidth, unsigned int *pHeight,
+                     unsigned int * pPitch, size_t * pSize)
+{
+    drmu_env_t * du = env;
+    fb_alloc_bo_buf_t * const abuf = calloc(1, sizeof(*abuf));
+    struct drm_mode_create_dumb dumb = {
+        .bpp    = bpp,
+        .width  = *pWidth,
+        .height = *pHeight
+    };
+
+    if (abuf == NULL)
+        goto fail;
+
+    if ((abuf->bo = drmu_bo_new_dumb(du, &dumb)) == NULL)
+        goto fail;
+
+    *pWidth  = dumb.width;
+    *pHeight = dumb.height;
+    *pPitch  = dumb.pitch;
+    *pSize   = dumb.size;
+    return abuf;
+
+fail:
+    *pWidth = 0;
+    *pHeight = 0;
+    *pPitch = 0;
+    *pSize = 0;
+    free(abuf);
+    return NULL;
+}
+
+static void *
+fb_alloc_bo_buf_mmap(void * v, size_t size)
+{
+    fb_alloc_bo_buf_t * const abuf = v;
+
+    return drmu_bo_mmap(abuf->bo, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE);
+}
+
+static drmu_bo_t *
+fb_alloc_bo_buf_bo(void * v)
+{
+    fb_alloc_bo_buf_t * const abuf = v;
+
+    return abuf->bo;
+}
+
+static int
+fb_alloc_bo_buf_fd(void * v)
+{
+    fb_alloc_bo_buf_t * const abuf = v;
+
+    return drmu_bo_export_fd(abuf->bo, 0);
+}
+
+static void
+fb_alloc_bo_buf_free(void * v)
+{
+    fb_alloc_bo_buf_t * const abuf = v;
+
+    drmu_bo_unref(&abuf->bo);
+    free(abuf);
+}
+
+static const drmu_fb_alloc_fns_t fb_alloc_bo_fns = {
+    .alloc_buf = fb_alloc_bo_alloc_buf,
+    .buf_mmap  = fb_alloc_bo_buf_mmap,
+    .buf_bo    = fb_alloc_bo_buf_bo,
+    .buf_fd    = fb_alloc_bo_buf_fd,
+    .sync      = drmu_benv_sync_none,  // BO always coherent
+    .rel_mmap  = drmu_benv_rel_mmap_unmap,
+    .rel_bo    = drmu_benv_rel_bo_nop,
+    .rel_fd    = drmu_benv_rel_fd_close,
+    .buf_free  = fb_alloc_bo_buf_free,
+    .env_free  = drmu_benv_env_free_none,
+};
+
+drmu_fb_t *
+drmu_fb_new_dumb_multi(drmu_env_t * const du, uint32_t w, uint32_t h,
+                       const uint32_t format, const uint64_t mod, const bool multi)
+{
+    unsigned int flags = multi ? DRMU_FB_ALLOC_FLAG_MULTI : 0;
+    drmu_benv_t * benv = drmu_benv_new(du, &fb_alloc_bo_fns, du);
+    drmu_fb_t * fb = NULL;
+
+    if (benv != NULL)
+        fb = drmu_fb_new_alloc_multi(du, benv, w, h, format, mod, flags);
+
+    drmu_benv_unref(&benv);
+    return fb;
 }
 
 drmu_fb_t *
@@ -1739,8 +2242,13 @@ drmu_fb_try_reuse(drmu_fb_t * dfb, uint32_t w, uint32_t h, const uint32_t format
     if (w > dfb->fb.width || h > dfb->fb.height || format != dfb->fb.pixel_format || mod != dfb->fb.modifier[0])
         return false;
 
-    dfb->active = drmu_rect_wh(w, h);
-    dfb->crop   = drmu_rect_shl16(dfb->active);
+    // Reset all per-use state to what a newly allocated fb would have so
+    // nothing is inherited from the previous user (pool reuse in particular)
+    // This sets active, crop, chroma siting & colour defaults
+    drmu_fb_int_fmt_size_set(dfb, format, dfb->fb.width, dfb->fb.height, drmu_rect_wh(w, h));
+    dfb->orientation = DRMU_ROTATION_0;
+    dfb->pixel_blend_mode = DRMU_FB_PIXEL_BLEND_UNSET;
+    dfb->hdr_metadata_isset = DRMU_ISSET_UNSET;
     return true;
 }
 
@@ -1798,328 +2306,6 @@ drmu_atomic_add_prop_fb(drmu_atomic_t * const da, const uint32_t obj_id, const u
 
 //----------------------------------------------------------------------------
 //
-// props fns (internal)
-
-typedef struct drmu_props_s {
-    struct drmu_env_s * du;
-    unsigned int n;
-    drmu_propinfo_t * info;
-    const drmu_propinfo_t ** by_name;
-} drmu_props_t;
-
-static void
-props_free(drmu_props_t * const props)
-{
-    free(props->info);  // As yet nothing else is allocated off this
-    free(props->by_name);
-    free(props);
-}
-
-static const drmu_propinfo_t *
-props_name_to_propinfo(const drmu_props_t * const props, const char * const name)
-{
-    unsigned int i = props->n / 2;
-    unsigned int a = 0;
-    unsigned int b = props->n;
-
-    while (a < b) {
-        const int r = strcmp(name, props->by_name[i]->prop.name);
-
-        if (r == 0)
-            return props->by_name[i];
-
-        if (r < 0) {
-            b = i;
-            i = (i + a) / 2;
-        } else {
-            a = i + 1;
-            i = (i + b) / 2;
-        }
-    }
-    return NULL;
-}
-
-static uint32_t
-props_name_to_id(const drmu_props_t * const props, const char * const name)
-{
-    return propinfo_prop_id(props_name_to_propinfo(props, name));
-}
-
-// Data must be freed later
-static int
-props_name_get_blob(const drmu_props_t * const props, const char * const name, void ** const ppdata, size_t * const plen)
-{
-    const drmu_propinfo_t * const pinfo = props_name_to_propinfo(props, name);
-
-    *ppdata = 0;
-    *plen = 0;
-
-    if (!pinfo)
-        return -ENOENT;
-    if ((pinfo->prop.flags & DRM_MODE_PROP_BLOB) == 0)
-        return -EINVAL;
-
-    return blob_data_read(props->du, (uint32_t)pinfo->val, ppdata, plen);
-}
-
-#if TRACE_PROP_NEW
-static void
-props_dump(const drmu_props_t * const props)
-{
-    if (props != NULL) {
-        unsigned int i;
-        drmu_env_t * const du = props->du;
-
-        for (i = 0; i != props->n; ++i) {
-            const drmu_propinfo_t * const inf = props->info + i;
-            const struct drm_mode_get_property * const p = &inf->prop;
-            char flagbuf[256];
-
-            flagbuf[0] = 0;
-            if (p->flags & DRM_MODE_PROP_PENDING)
-                strcat(flagbuf, ":pending");
-            if (p->flags & DRM_MODE_PROP_RANGE)
-                strcat(flagbuf, ":urange");
-            if (p->flags & DRM_MODE_PROP_IMMUTABLE)
-                strcat(flagbuf, ":immutable");
-            if (p->flags & DRM_MODE_PROP_ENUM)
-                strcat(flagbuf, ":enum");
-            if (p->flags & DRM_MODE_PROP_BLOB)
-                strcat(flagbuf, ":blob");
-            if (p->flags & DRM_MODE_PROP_BITMASK)
-                strcat(flagbuf, ":bitmask");
-            if ((p->flags & DRM_MODE_PROP_EXTENDED_TYPE) == DRM_MODE_PROP_OBJECT)
-                strcat(flagbuf, ":object");
-            else if ((p->flags & DRM_MODE_PROP_EXTENDED_TYPE) == DRM_MODE_PROP_SIGNED_RANGE)
-                strcat(flagbuf, ":srange");
-            else if ((p->flags & DRM_MODE_PROP_EXTENDED_TYPE) != 0)
-                strcat(flagbuf, ":?xtype?");
-            if (p->flags & ~(DRM_MODE_PROP_LEGACY_TYPE |
-                             DRM_MODE_PROP_EXTENDED_TYPE |
-                             DRM_MODE_PROP_PENDING |
-                             DRM_MODE_PROP_IMMUTABLE |
-                             DRM_MODE_PROP_ATOMIC))
-                strcat(flagbuf, ":?other?");
-            if (p->flags & DRM_MODE_PROP_ATOMIC)
-                strcat(flagbuf, ":atomic");
-
-
-            drmu_info(du, "Prop%02d/%02d: %#-4x %-16s val=%#-4"PRIx64" flags=%#x%s, values=%d, blobs=%d",
-                      i, props->n, p->prop_id,
-                      p->name, inf->val,
-                      p->flags, flagbuf,
-                      p->count_values,
-                      p->count_enum_blobs);
-        }
-    }
-}
-#endif
-
-static int
-props_qsort_by_name_cb(const void * va, const void * vb)
-{
-    const drmu_propinfo_t * const a = *(drmu_propinfo_t **)va;
-    const drmu_propinfo_t * const b = *(drmu_propinfo_t **)vb;
-    return strcmp(a->prop.name, b->prop.name);
-}
-
-// At the moment we don't need / want to fill in the values / blob arrays
-// we just want the name - will get the extra info if we need it
-static int
-propinfo_fill(drmu_env_t * const du, drmu_propinfo_t * const inf, uint32_t propid, uint64_t val)
-{
-    int rv;
-
-    inf->val = val;
-    inf->prop.prop_id = propid;
-    if ((rv = drmu_ioctl(du, DRM_IOCTL_MODE_GETPROPERTY, &inf->prop)) != 0)
-        drmu_err(du, "Failed to get property %d: %s", propid, strerror(-rv));
-    return rv;
-}
-
-static int
-props_get_properties(drmu_env_t * const du, const uint32_t objid, const uint32_t objtype,
-                     uint32_t ** const ppPropids, uint64_t ** const ppValues)
-{
-    struct drm_mode_obj_get_properties obj_props = {
-        .obj_id = objid,
-        .obj_type = objtype,
-    };
-    uint64_t * values = NULL;
-    uint32_t * propids = NULL;
-    unsigned int n = 0;
-    int rv;
-
-    for (;;) {
-        if ((rv = drmu_ioctl(du, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &obj_props)) < 0) {
-            drmu_err(du, "drmModeObjectGetProperties failed: %s", strerror(-rv));
-            goto fail;
-        }
-
-        if (obj_props.count_props <= n)
-            break;
-
-        free(values);
-        values = NULL;
-        free(propids);
-        propids = NULL;
-        n = obj_props.count_props;
-        if ((obj_props.prop_values_ptr = io_alloc(values, n)) == 0 ||
-            (obj_props.props_ptr =       io_alloc(propids, n)) == 0) {
-            drmu_err(du, "obj/value array alloc failed");
-            rv = -ENOMEM;
-            goto fail;
-        }
-    }
-
-    *ppValues = values;
-    *ppPropids = propids;
-    return (int)n;
-
-fail:
-    free(values);
-    free(propids);
-    *ppPropids = NULL;
-    *ppValues = NULL;
-    return rv;
-}
-
-static drmu_props_t *
-props_new(drmu_env_t * const du, const uint32_t objid, const uint32_t objtype)
-{
-    drmu_props_t * const props = calloc(1, sizeof(*props));
-    int rv;
-    uint64_t * values;
-    uint32_t * propids;
-
-    if (props == NULL) {
-        drmu_err(du, "%s: Failed struct alloc", __func__);
-        return NULL;
-    }
-    props->du = du;
-
-    if ((rv = props_get_properties(du, objid, objtype, &propids, &values)) < 0)
-        goto fail;
-
-    props->n = rv;
-    if ((props->info = calloc(props->n, sizeof(*props->info))) == NULL ||
-        (props->by_name = malloc(props->n * sizeof(*props->by_name))) == NULL) {
-        drmu_err(du, "info/name array alloc failed");
-        goto fail;
-    }
-
-    for (unsigned int i = 0; i < props->n; ++i) {
-        drmu_propinfo_t * const inf = props->info + i;
-
-        props->by_name[i] = inf;
-        if (propinfo_fill(du, inf, propids[i], values[i]) != 0)
-            goto fail;
-    }
-
-    // Sort into name order for faster lookup
-    qsort(props->by_name, props->n, sizeof(*props->by_name), props_qsort_by_name_cb);
-
-    free(values);
-    free(propids);
-    return props;
-
-fail:
-    props_free(props);
-    free(values);
-    free(propids);
-    return NULL;
-}
-
-int
-drmu_atomic_obj_add_snapshot(drmu_atomic_t * const da, const uint32_t objid, const uint32_t objtype)
-{
-#if 0
-    drmu_env_t * const du = drmu_atomic_env(da);
-    drmu_props_t * props = NULL;
-    unsigned int i;
-    int rv;
-
-    if (!du)
-        return -EINVAL;
-
-    if ((props = props_new(du, objid, objtype)) == NULL)
-        return -ENOENT;
-
-    for (i = 0; i != props->n; ++i) {
-        if ((props->info[i].prop.flags & (DRM_MODE_PROP_IMMUTABLE | DRM_MODE_PROP_ATOMIC)) != 0 || props->info[i].prop.prop_id == 2)
-            continue;
-        if ((rv = drmu_atomic_add_prop_generic(da, objid, props->info[i].prop.prop_id, props->info[i].val, 0, 0, NULL)) != 0)
-            goto fail;
-    }
-    rv = 0;
-
-fail:
-    props_free(props);
-    return rv;
-#else
-    uint64_t * values;
-    uint32_t * propids;
-    int rv;
-    unsigned int i, n;
-    drmu_env_t * const du = drmu_atomic_env(da);
-
-    if (!du)
-        return -EINVAL;
-
-    if ((rv = props_get_properties(du, objid, objtype, &propids, &values)) < 0)
-        goto fail;
-    n = rv;
-
-    for (i = 0; i != n; ++i) {
-        if ((rv = drmu_atomic_add_prop_value(da, objid, propids[i], values[i])) != 0)
-            goto fail;
-    }
-
-fail:
-    free(values);
-    free(propids);
-    return rv;
-#endif
-}
-
-static int
-drmu_atomic_props_add_save(drmu_atomic_t * const da, const uint32_t objid, const drmu_props_t * props)
-{
-    unsigned int i;
-    int rv;
-    drmu_env_t * const du = drmu_atomic_env(da);
-
-    if (props == NULL)
-        return 0;
-    if (du == NULL)
-        return -EINVAL;
-
-    for (i = 0; i != props->n; ++i) {
-        if ((props->info[i].prop.flags & DRM_MODE_PROP_IMMUTABLE) != 0)
-            continue;
-
-        // Blobs, if set, are prone to running out of refs and vanishing, so we
-        // must copy. If we fail to copy the blob for any reason drop through
-        // to the generic add and hope that that will do
-        if ((props->info[i].prop.flags & DRM_MODE_PROP_BLOB) != 0 && props->info[i].val != 0) {
-            drmu_blob_t * b = drmu_blob_copy_id(du, (uint32_t)props->info[i].val);
-            if (b != NULL) {
-                rv = drmu_atomic_add_prop_blob(da, objid, props->info[i].prop.prop_id, b);
-                drmu_blob_unref(&b);
-                if (rv == 0)
-                    continue;
-            }
-        }
-
-        // Generic value
-        if ((rv = drmu_atomic_add_prop_value(da, objid, props->info[i].prop.prop_id, props->info[i].val)) != 0)
-            return rv;
-    }
-    return 0;
-}
-
-//----------------------------------------------------------------------------
-//
 // Rotation util
 
 static unsigned int
@@ -2172,6 +2358,7 @@ typedef struct drmu_crtc_s {
 
     struct {
         drmu_prop_range_t * active;
+        drmu_prop_range_t * background_color;
         uint32_t mode_id;
     } pid;
 
@@ -2183,6 +2370,7 @@ static void
 crtc_uninit(drmu_crtc_t * const dc)
 {
     drmu_prop_range_delete(&dc->pid.active);
+    drmu_prop_range_delete(&dc->pid.background_color);
     drmu_blob_unref(&dc->mode_id_blob);
 }
 
@@ -2300,17 +2488,18 @@ crtc_init(drmu_env_t * const du, drmu_crtc_t * const dc, const unsigned int idx,
         return rv;
     }
 
-    props = props_new(du, dc->crtc.crtc_id, DRM_MODE_OBJECT_CRTC);
+    props = drmu_props_new(du, dc->crtc.crtc_id, DRM_MODE_OBJECT_CRTC);
 
     if (props != NULL) {
 #if TRACE_PROP_NEW
         drmu_info(du, "CRTC id=%#x, idx=%d:", dc->crtc.crtc_id, dc->crtc_idx);
-        props_dump(props);
+        drmu_props_dump(props);
 #endif
-        dc->pid.mode_id = props_name_to_id(props, "MODE_ID");
-        dc->pid.active = drmu_prop_range_new(du, props_name_to_id(props, "ACTIVE"));
+        dc->pid.mode_id = drmu_props_name_to_id(props, "MODE_ID");
+        dc->pid.background_color = drmu_prop_range_new(du, drmu_props_name_to_id(props, "BACKGROUND_COLOR"));
+        dc->pid.active = drmu_prop_range_new(du, drmu_props_name_to_id(props, "ACTIVE"));
 
-        props_free(props);
+        drmu_props_unref(&props);
     }
 
     return 0;
@@ -2404,6 +2593,18 @@ int
 drmu_atomic_crtc_add_active(struct drmu_atomic_s * const da, drmu_crtc_t * const dc, unsigned int val)
 {
     return drmu_atomic_add_prop_range(da, dc->crtc.crtc_id, dc->pid.active, val);
+}
+
+bool
+drmu_crtc_has_background_color(const drmu_crtc_t * const dc)
+{
+    return dc->pid.background_color != NULL;
+}
+
+int
+drmu_atomic_crtc_add_background_color(struct drmu_atomic_s * const da, drmu_crtc_t * const dc, const drmu_rgba_t rgba)
+{
+    return drmu_atomic_add_prop_range(da, dc->crtc.crtc_id, dc->pid.background_color, drmu_rgba_to_u64(rgba));
 }
 
 // Use the same claim logic as we do for planes
@@ -2527,7 +2728,7 @@ struct drmu_conn_s {
     uint64_t rot_vals[8];
     drmu_blob_t * hdr_metadata_blob;
 
-    uint32_t * writeback_fmts;
+    drmu_blob_t * wb_fmts_blob;
     uint32_t * writeback_fmts_sorted;
     unsigned int writeback_fmts_count;
 
@@ -2658,7 +2859,7 @@ const uint32_t *
 drmu_conn_writeback_formats(drmu_conn_t * const dn, unsigned int * const ppcount)
 {
     *ppcount = dn->writeback_fmts_count;
-    return dn->writeback_fmts;
+    return drmu_blob_data(dn->wb_fmts_blob);
 }
 
 static int
@@ -2702,6 +2903,17 @@ drmu_conn_is_writeback(const drmu_conn_t * const dn)
     return dn->conn.connector_type == DRM_MODE_CONNECTOR_WRITEBACK;
 }
 
+drmu_tri_t
+drmu_conn_is_live(const drmu_conn_t * const dn)
+{
+    // DRM_xxx definitions for this seem lacking from the uapi!
+    // Can be found in a linux tree in include/drm/drm_connector.h
+    // or xf86drmMode.h which we are trying to avoid as a dependancy
+    return dn->conn.connection == 1 ? DRMU_TRI_TRUE :
+        dn->conn.connection == 2 ? DRMU_TRI_FALSE :
+            DRMU_TRI_UNKNOWN; // connection == 3
+}
+
 const char *
 drmu_conn_name(const drmu_conn_t * const dn)
 {
@@ -2739,11 +2951,10 @@ conn_uninit(drmu_conn_t * const dn)
 
     free(dn->modes);
     free(dn->enc_ids);
-    free(dn->writeback_fmts);
+    drmu_blob_unref(&dn->wb_fmts_blob);
     free(dn->writeback_fmts_sorted);
     dn->modes = NULL;
     dn->enc_ids = NULL;
-    dn->writeback_fmts = NULL;
     dn->writeback_fmts_sorted = NULL;
     dn->modes_size = 0;
     dn->enc_ids_size = 0;
@@ -2771,6 +2982,7 @@ conn_init(drmu_env_t * const du, drmu_conn_t * const dn, unsigned int conn_idx, 
             free(dn->modes);
             if (io_alloc(dn->modes, modes_req) == 0) {
                 drmu_err(du, "Failed to alloc modes array");
+                rv = -ENOMEM;
                 goto fail;
             }
             dn->modes_size = modes_req;
@@ -2782,6 +2994,7 @@ conn_init(drmu_env_t * const du, drmu_conn_t * const dn, unsigned int conn_idx, 
             free(dn->enc_ids);
             if (io_alloc(dn->enc_ids, encs_req) == 0) {
                 drmu_err(du, "Failed to alloc encs array");
+                rv = -ENOMEM;
                 goto fail;
             }
             dn->enc_ids_size = encs_req;
@@ -2807,7 +3020,7 @@ conn_init(drmu_env_t * const du, drmu_conn_t * const dn, unsigned int conn_idx, 
         snprintf(dn->name, sizeof(dn->name)-1, "%s-%"PRIu32,
                  conn_type_names[dn->conn.connector_type], dn->conn.connector_type_id);
 
-    props = props_new(du, dn->conn.connector_id, DRM_MODE_OBJECT_CONNECTOR);
+    props = drmu_props_new(du, dn->conn.connector_id, DRM_MODE_OBJECT_CONNECTOR);
 
     // Spin over encoders to create a crtc mask
     dn->avail_crtc_mask = 0;
@@ -2821,31 +3034,32 @@ conn_init(drmu_env_t * const du, drmu_conn_t * const dn, unsigned int conn_idx, 
     }
 
     if (props != NULL) {
-        void * wb_blob_data;
-        size_t wb_blob_len;
+        size_t wb_blob_len = 0;
 
 #if TRACE_PROP_NEW
         drmu_info(du, "Connector id=%d, type=%d.%d (%s), crtc_mask=%#x:",
                   dn->conn.connector_id, dn->conn.connector_type, dn->conn.connector_type_id, drmu_conn_name(dn),
                   dn->avail_crtc_mask);
-        props_dump(props);
+        drmu_props_dump(props);
 #endif
-        dn->pid.crtc_id             = drmu_prop_object_new_propinfo(du, dn->conn.connector_id, props_name_to_propinfo(props, "CRTC_ID"));
-        dn->pid.max_bpc             = drmu_prop_range_new(du, props_name_to_id(props, "max bpc"));
-        dn->pid.colorspace          = drmu_prop_enum_new(du, props_name_to_id(props, "Colorspace"));
-        dn->pid.broadcast_rgb       = drmu_prop_enum_new(du, props_name_to_id(props, "Broadcast RGB"));
-        dn->pid.rotation            = drmu_prop_bitmask_new(du, props_name_to_id(props, "rotation"));
-        dn->pid.hdr_output_metadata = props_name_to_id(props, "HDR_OUTPUT_METADATA");
-        dn->pid.writeback_fb_id     = props_name_to_id(props, "WRITEBACK_FB_ID");
-        dn->pid.writeback_out_fence_ptr = props_name_to_id(props, "WRITEBACK_OUT_FENCE_PTR");
+        dn->pid.crtc_id             = drmu_prop_object_new_propinfo(du, dn->conn.connector_id, drmu_props_name_to_propinfo(props, "CRTC_ID"));
+        dn->pid.max_bpc             = drmu_prop_range_new(du, drmu_props_name_to_id(props, "max bpc"));
+        dn->pid.colorspace          = drmu_prop_enum_new(du, drmu_props_name_to_id(props, "Colorspace"));
+        dn->pid.broadcast_rgb       = drmu_prop_enum_new(du, drmu_props_name_to_id(props, "Broadcast RGB"));
+        dn->pid.rotation            = drmu_prop_bitmask_new(du, drmu_props_name_to_id(props, "rotation"));
+        dn->pid.hdr_output_metadata = drmu_props_name_to_id(props, "HDR_OUTPUT_METADATA");
+        dn->pid.writeback_fb_id     = drmu_props_name_to_id(props, "WRITEBACK_FB_ID");
+        dn->pid.writeback_out_fence_ptr = drmu_props_name_to_id(props, "WRITEBACK_OUT_FENCE_PTR");
 
-        props_name_get_blob(props, "WRITEBACK_PIXEL_FORMATS", &wb_blob_data, &wb_blob_len);
-        props_free(props);
-        dn->writeback_fmts = wb_blob_data;
-        dn->writeback_fmts_count = wb_blob_len / sizeof(*dn->writeback_fmts);
-        if (dn->writeback_fmts != NULL &&
+        dn->wb_fmts_blob = blob_new_props_name(du, props, "WRITEBACK_PIXEL_FORMATS");
+        drmu_props_unref(&props);
+
+        wb_blob_len = drmu_blob_len(dn->wb_fmts_blob);
+        dn->writeback_fmts_count = wb_blob_len / sizeof(*dn->writeback_fmts_sorted);
+
+        if (wb_blob_len != 0 &&
             (dn->writeback_fmts_sorted = malloc(wb_blob_len)) != NULL) {
-            memcpy(dn->writeback_fmts_sorted, dn->writeback_fmts, wb_blob_len);
+            memcpy(dn->writeback_fmts_sorted, drmu_blob_data(dn->wb_fmts_blob), wb_blob_len);
             qsort(dn->writeback_fmts_sorted, dn->writeback_fmts_count,
                   sizeof(*dn->writeback_fmts_sorted), wb_fmt_cmp_cb);
         }
@@ -2973,8 +3187,7 @@ typedef struct drmu_plane_s {
     int plane_type;
     struct drm_mode_get_plane plane;
 
-    void * formats_in;
-    size_t formats_in_len;
+    drmu_blob_t * formats_blob;
     const struct drm_format_modifier_blob * fmts_hdr;
     fmt_idx_t * fmt_idxs; // Sorted formats with original index
 
@@ -3114,7 +3327,7 @@ const uint32_t *
 drmu_plane_formats(const drmu_plane_t * const dp, unsigned int * const pCount)
 {
     *pCount = dp->fmts_hdr->count_formats;
-    return (const uint32_t *)((const uint8_t *)dp->formats_in + dp->fmts_hdr->formats_offset);
+    return (const uint32_t *)((const uint8_t *)drmu_blob_data(dp->formats_blob) + dp->fmts_hdr->formats_offset);
 }
 
 unsigned int
@@ -3145,7 +3358,7 @@ plane_format_find(const drmu_plane_t * const dp, const uint32_t format)
 bool
 drmu_plane_format_check(const drmu_plane_t * const dp, const uint32_t format, const uint64_t modifier)
 {
-    const struct drm_format_modifier * const mods = (const struct drm_format_modifier *)((const uint8_t *)dp->formats_in + dp->fmts_hdr->modifiers_offset);
+    const struct drm_format_modifier * const mods = (const struct drm_format_modifier *)((const uint8_t *)drmu_blob_data(dp->formats_blob) + dp->fmts_hdr->modifiers_offset);
     uint64_t modbase = modifier;
     int fmt_no = plane_format_find(dp, format);
     unsigned int i;
@@ -3288,8 +3501,7 @@ plane_uninit(drmu_plane_t * const dp)
     drmu_prop_range_delete(&dp->pid.zpos);
     free(dp->fmt_idxs);
     dp->fmt_idxs = NULL;
-    free(dp->formats_in);
-    dp->formats_in = NULL;
+    drmu_blob_unref(&dp->formats_blob);
 }
 
 
@@ -3309,31 +3521,31 @@ plane_init(drmu_env_t * const du, drmu_plane_t * const dp, const uint32_t plane_
         return rv;
     }
 
-    if ((props = props_new(du, dp->plane.plane_id, DRM_MODE_OBJECT_PLANE)) == NULL)
+    if ((props = drmu_props_new(du, dp->plane.plane_id, DRM_MODE_OBJECT_PLANE)) == NULL)
         return -EINVAL;
 
 #if TRACE_PROP_NEW
     drmu_info(du, "Plane id %d: (CRTC %#x, FB %#x, Possible CRTCs %#x)",
               plane_id, dp->plane.crtc_id, dp->plane.fb_id, dp->plane.possible_crtcs);
-    props_dump(props);
+    drmu_props_dump(props);
 #endif
 
-    if ((dp->pid.crtc_id = props_name_to_id(props, "CRTC_ID")) == 0 ||
-        (dp->pid.fb_id  = props_name_to_id(props, "FB_ID")) == 0 ||
-        (dp->pid.crtc_h = drmu_prop_range_new(du, props_name_to_id(props, "CRTC_H"))) == NULL ||
-        (dp->pid.crtc_w = drmu_prop_range_new(du, props_name_to_id(props, "CRTC_W"))) == NULL ||
-        (dp->pid.crtc_x = props_name_to_id(props, "CRTC_X")) == 0 ||
-        (dp->pid.crtc_y = props_name_to_id(props, "CRTC_Y")) == 0 ||
-        (dp->pid.src_h  = drmu_prop_range_new(du, props_name_to_id(props, "SRC_H"))) == NULL ||
-        (dp->pid.src_w  = drmu_prop_range_new(du, props_name_to_id(props, "SRC_W"))) == NULL ||
-        (dp->pid.src_x  = props_name_to_id(props, "SRC_X")) == 0 ||
-        (dp->pid.src_y  = props_name_to_id(props, "SRC_Y")) == 0 ||
-        props_name_get_blob(props, "IN_FORMATS", &dp->formats_in, &dp->formats_in_len) != 0)
+    if ((dp->pid.crtc_id = drmu_props_name_to_id(props, "CRTC_ID")) == 0 ||
+        (dp->pid.fb_id  = drmu_props_name_to_id(props, "FB_ID")) == 0 ||
+        (dp->pid.crtc_h = drmu_prop_range_new(du, drmu_props_name_to_id(props, "CRTC_H"))) == NULL ||
+        (dp->pid.crtc_w = drmu_prop_range_new(du, drmu_props_name_to_id(props, "CRTC_W"))) == NULL ||
+        (dp->pid.crtc_x = drmu_props_name_to_id(props, "CRTC_X")) == 0 ||
+        (dp->pid.crtc_y = drmu_props_name_to_id(props, "CRTC_Y")) == 0 ||
+        (dp->pid.src_h  = drmu_prop_range_new(du, drmu_props_name_to_id(props, "SRC_H"))) == NULL ||
+        (dp->pid.src_w  = drmu_prop_range_new(du, drmu_props_name_to_id(props, "SRC_W"))) == NULL ||
+        (dp->pid.src_x  = drmu_props_name_to_id(props, "SRC_X")) == 0 ||
+        (dp->pid.src_y  = drmu_props_name_to_id(props, "SRC_Y")) == 0 ||
+        (dp->formats_blob = blob_new_props_name(du, props, "IN_FORMATS")) == NULL)
     {
         drmu_err(du, "%s: failed to find required id", __func__);
         goto fail;
     }
-    dp->fmts_hdr = dp->formats_in;
+    dp->fmts_hdr = drmu_blob_data(dp->formats_blob);
 
     if ((dp->fmt_idxs = malloc(sizeof(*dp->fmt_idxs) * dp->fmts_hdr->count_formats)) == NULL)
     {
@@ -3342,7 +3554,7 @@ plane_init(drmu_env_t * const du, drmu_plane_t * const dp, const uint32_t plane_
     }
     for (i = 0; i != dp->fmts_hdr->count_formats; ++i)
         dp->fmt_idxs[i] = (fmt_idx_t){
-            .fmt = ((uint32_t*)((const uint8_t *)dp->formats_in + dp->fmts_hdr->formats_offset))[i],
+            .fmt = ((uint32_t*)((const uint8_t *)dp->fmts_hdr + dp->fmts_hdr->formats_offset))[i],
             .idx = i};
     qsort(dp->fmt_idxs, dp->fmts_hdr->count_formats, sizeof(*dp->fmt_idxs), fmt_idx_cmp);
 #if 0
@@ -3352,40 +3564,40 @@ plane_init(drmu_env_t * const du, drmu_plane_t * const dp, const uint32_t plane_
     }
 #endif
 
-    dp->pid.alpha            = drmu_prop_range_new(du, props_name_to_id(props, "alpha"));
-    dp->pid.color_encoding   = drmu_prop_enum_new(du, props_name_to_id(props, "COLOR_ENCODING"));
-    dp->pid.color_range      = drmu_prop_enum_new(du, props_name_to_id(props, "COLOR_RANGE"));
-    dp->pid.pixel_blend_mode = drmu_prop_enum_new(du, props_name_to_id(props, "pixel blend mode"));
-    dp->pid.rotation         = drmu_prop_enum_new(du, props_name_to_id(props, "rotation"));
-    dp->pid.chroma_siting_h  = drmu_prop_range_new(du, props_name_to_id(props, "CHROMA_SITING_H"));
-    dp->pid.chroma_siting_v  = drmu_prop_range_new(du, props_name_to_id(props, "CHROMA_SITING_V"));
-    dp->pid.zpos             = drmu_prop_range_new(du, props_name_to_id(props, "zpos"));
+    dp->pid.alpha            = drmu_prop_range_new(du, drmu_props_name_to_id(props, "alpha"));
+    dp->pid.color_encoding   = drmu_prop_enum_new(du, drmu_props_name_to_id(props, "COLOR_ENCODING"));
+    dp->pid.color_range      = drmu_prop_enum_new(du, drmu_props_name_to_id(props, "COLOR_RANGE"));
+    dp->pid.pixel_blend_mode = drmu_prop_enum_new(du, drmu_props_name_to_id(props, "pixel blend mode"));
+    dp->pid.rotation         = drmu_prop_enum_new(du, drmu_props_name_to_id(props, "rotation"));
+    dp->pid.chroma_siting_h  = drmu_prop_range_new(du, drmu_props_name_to_id(props, "CHROMA_SITING_H"));
+    dp->pid.chroma_siting_v  = drmu_prop_range_new(du, drmu_props_name_to_id(props, "CHROMA_SITING_V"));
+    dp->pid.zpos             = drmu_prop_range_new(du, drmu_props_name_to_id(props, "zpos"));
 
     dp->rot_mask = rotation_make_array(dp->pid.rotation, dp->rot_vals);
 
     {
-        const drmu_propinfo_t * const pinfo = props_name_to_propinfo(props, "type");
-        drmu_prop_enum_t * etype = drmu_prop_enum_new(du, props_name_to_id(props, "type"));
+        const uint64_t ptype = drmu_propinfo_val(drmu_props_name_to_propinfo(props, "type"));
+        drmu_prop_enum_t * etype = drmu_prop_enum_new(du, drmu_props_name_to_id(props, "type"));
         const uint64_t * p;
 
-        if ((p = drmu_prop_enum_value(etype, "Primary")) && *p == pinfo->val)
+        if ((p = drmu_prop_enum_value(etype, "Primary")) && *p == ptype)
             dp->plane_type = DRMU_PLANE_TYPE_PRIMARY;
-        else if ((p = drmu_prop_enum_value(etype, "Cursor")) && *p == pinfo->val)
+        else if ((p = drmu_prop_enum_value(etype, "Cursor")) && *p == ptype)
             dp->plane_type = DRMU_PLANE_TYPE_CURSOR;
-        else if ((p = drmu_prop_enum_value(etype, "Overlay")) && *p == pinfo->val)
+        else if ((p = drmu_prop_enum_value(etype, "Overlay")) && *p == ptype)
             dp->plane_type = DRMU_PLANE_TYPE_OVERLAY;
         else {
-            drmu_debug(du, "Unexpected plane type: %"PRId64, pinfo->val);
+            drmu_debug(du, "Unexpected plane type: %"PRId64, ptype);
             dp->plane_type = DRMU_PLANE_TYPE_UNKNOWN;
         }
         drmu_prop_enum_delete(&etype);
     }
 
-    props_free(props);
+    drmu_props_unref(&props);
     return 0;
 
 fail:
-    props_free(props);
+    drmu_props_unref(&props);
     return -EINVAL;
 }
 
@@ -3418,6 +3630,8 @@ typedef struct drmu_env_s {
 
     drmu_env_post_delete_fn post_delete_fn;
     void * post_delete_v;
+
+    struct drm_version version;
 } drmu_env_t;
 
 // Retrieve the the n-th conn
@@ -3626,6 +3840,8 @@ env_free(drmu_env_t * const du)
     env_free_conns(du);
     env_free_crtcs(du);
     drmu_bo_env_uninit(&du->boe);
+    free(du->version.name);
+    free(du->version.desc);
     pthread_mutex_destroy(&du->lock);
 
     {
@@ -3694,6 +3910,47 @@ drmu_env_ref(drmu_env_t * const du)
 }
 
 static int
+atomic_props_add_save(drmu_atomic_t * const da, const uint32_t objid, const drmu_props_t * props)
+{
+    unsigned int i;
+    int rv;
+    drmu_env_t * const du = drmu_atomic_env(da);
+    const drmu_propinfo_t * pi;
+
+    if (props == NULL)
+        return 0;
+    if (du == NULL)
+        return -EINVAL;
+
+    for (i = 0; (pi = drmu_props_propinfo_n(props, i)) != NULL; ++i) {
+        const uint32_t flags = drmu_propinfo_flags(pi);
+        const uint32_t pid = drmu_propinfo_id(pi);
+        const uint64_t val = drmu_propinfo_val(pi);
+
+        if ((flags & DRM_MODE_PROP_IMMUTABLE) != 0)
+            continue;
+
+        // Blobs, if set, are prone to running out of refs and vanishing, so we
+        // must copy. If we fail to copy the blob for any reason drop through
+        // to the generic add and hope that that will do
+        if ((flags & DRM_MODE_PROP_BLOB) != 0 && val != 0) {
+            drmu_blob_t * b = drmu_blob_copy_id(du, (uint32_t)val);
+            if (b != NULL) {
+                rv = drmu_atomic_add_prop_blob(da, objid, pid, b);
+                drmu_blob_unref(&b);
+                if (rv == 0)
+                    continue;
+            }
+        }
+
+        // Generic value
+        if ((rv = drmu_atomic_add_prop_value(da, objid, pid, val)) != 0)
+            return rv;
+    }
+    return 0;
+}
+
+static int
 env_object_state_save(drmu_env_t * const du, const uint32_t obj_id, const uint32_t obj_type)
 {
     drmu_props_t * props;
@@ -3703,7 +3960,7 @@ env_object_state_save(drmu_env_t * const du, const uint32_t obj_id, const uint32
     if (!du->da_restore)
         return -EINVAL;
 
-    if ((props = props_new(du, obj_id, obj_type)) == NULL)
+    if ((props = drmu_props_new(du, obj_id, obj_type)) == NULL)
         return -ENOENT;
 
     if ((da = drmu_atomic_new(du)) == NULL) {
@@ -3711,15 +3968,15 @@ env_object_state_save(drmu_env_t * const du, const uint32_t obj_id, const uint32
         goto fail;
     }
 
-    if ((rv = drmu_atomic_props_add_save(da, obj_id, props)) != 0)
+    if ((rv = atomic_props_add_save(da, obj_id, props)) != 0)
         goto fail;
 
-    props_free(props);
+    drmu_props_unref(&props);
     return drmu_atomic_env_restore_add_snapshot(&da);
 
 fail:
-    if (props)
-        props_free(props);
+    drmu_atomic_unref(&da);
+    drmu_props_unref(&props);
     return rv;
 }
 
@@ -3826,6 +4083,52 @@ drmu_env_int_poll_get(drmu_env_t * const du)
     return pe;
 }
 
+const char *
+drmu_env_name(const drmu_env_t * const du)
+{
+    return du == NULL ? "<null>" : du->version.name;
+}
+
+const char *
+drmu_env_desc(const drmu_env_t * const du)
+{
+    return du == NULL ? "<null>" : du->version.desc;
+}
+
+int
+drmu_env_ver_major(const drmu_env_t * const du)
+{
+    return du == NULL ? 0 : du->version.version_major;
+}
+
+int
+drmu_env_ver_minor(const drmu_env_t * const du)
+{
+    return du == NULL ? 0 : du->version.version_minor;
+}
+
+int
+drmu_env_ver_patch(const drmu_env_t * const du)
+{
+    return du == NULL ? 0 : du->version.version_patchlevel;
+}
+
+int
+drmu_env_get_cap(drmu_env_t * const du, const uint64_t cap, uint64_t * const pValue)
+{
+    int rv;
+    struct drm_get_cap getcap = {
+        .capability = cap,
+        .value = 0
+    };
+    if ((rv = drmu_ioctl(du, DRM_IOCTL_GET_CAP, &getcap)) != 0)
+        return rv;
+
+    if (pValue != NULL)
+        *pValue = getcap.value;
+    return getcap.value > INT_MAX ? INT_MAX : (int)getcap.value;
+}
+
 // Closes fd on failure
 drmu_env_t *
 drmu_env_new_fd2(const int fd, const struct drmu_log_env_s * const log,
@@ -3850,6 +4153,26 @@ drmu_env_new_fd2(const int fd, const struct drmu_log_env_s * const log,
 
     pthread_mutex_init(&du->lock, NULL);
     drmu_bo_env_init(&du->boe);
+
+    // Version has a date field but it seems to contain rubbish at best
+    // so ignore it.
+    if (drmu_ioctl(du, DRM_IOCTL_VERSION, &du->version) != 0) {
+        drmu_debug(du, "Failed to get version info");
+        goto fail1;
+    }
+    if (io_alloc(du->version.name, du->version.name_len + 1) == 0 ||
+        io_alloc(du->version.desc, du->version.desc_len + 1) == 0) {
+        drmu_err(du, "Failed to alloc memory for version");
+        goto fail1;
+    }
+    du->version.date_len = 0; // Ignore
+    if (drmu_ioctl(du, DRM_IOCTL_VERSION, &du->version) != 0) {
+        drmu_err(du, "Failed to get version info 2nd time!");
+        goto fail1;
+    }
+    // Doesn't appear to be zero terminated from ioctl so make it so
+    du->version.name[du->version.name_len] = 0;
+    du->version.desc[du->version.desc_len] = 0;
 
     // We need atomic for almost everything we do
     if (env_set_client_cap(du, DRM_CLIENT_CAP_ATOMIC, 1) != 0) {

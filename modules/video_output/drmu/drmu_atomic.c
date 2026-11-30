@@ -249,17 +249,18 @@ aprop_obj_sub(aprop_obj_t * const po_a, const aprop_obj_t * const po_b)
 }
 
 
+// Fns for props that have no associated object (plain values)
+static const drmu_atomic_prop_fns_t aprop_null_fns = {
+    .ref    = drmu_prop_fn_null_ref,
+    .unref  = drmu_prop_fn_null_unref,
+    .commit = drmu_prop_fn_null_commit
+};
+
 static aprop_prop_t *
 aprop_obj_prop_get(aprop_obj_t * const po, const uint32_t id)
 {
     unsigned int i;
     aprop_prop_t * pp = po->props;
-
-    static const drmu_atomic_prop_fns_t null_fns = {
-        .ref    = drmu_prop_fn_null_ref,
-        .unref  = drmu_prop_fn_null_unref,
-        .commit = drmu_prop_fn_null_commit
-    };
 
     for (i = 0; i != po->n; ++i, ++pp) {
         if (pp->id == id)
@@ -281,7 +282,8 @@ aprop_obj_prop_get(aprop_obj_t * const po, const uint32_t id)
     ++po->n;
 
     pp->id = id;
-    pp->fns = &null_fns;
+    pp->fns = &aprop_null_fns;
+    pp->v = NULL;
     return pp;
 }
 
@@ -679,12 +681,12 @@ drmu_atomic_add_prop_generic(drmu_atomic_t * const da,
         if (pp == NULL)
             return -ENOMEM;
 
+        // Always replace fns & v. If we are overwriting a prop that had an
+        // object with a plain value then we must not keep the old object
         aprop_prop_unref(pp);
         pp->value = value;
-        if (fns) {
-            pp->fns = fns;
-            pp->v = v;
-        }
+        pp->fns = fns ? fns : &aprop_null_fns;
+        pp->v = fns ? v : NULL;
         aprop_prop_ref(pp);
         return 0;
     }
@@ -693,10 +695,12 @@ drmu_atomic_add_prop_generic(drmu_atomic_t * const da,
 int
 drmu_atomic_add_prop_value(drmu_atomic_t * const da, const uint32_t obj_id, const uint32_t prop_id, const uint64_t value)
 {
-    if (drmu_atomic_add_prop_generic(da, obj_id, prop_id, value, NULL, NULL) < 0)
-        drmu_warn(drmu_atomic_env(da), "%s: Failed to set obj_id=%#x, prop_id=%#x, val=%" PRId64, __func__,
-                 obj_id, prop_id, value);
-    return 0;
+    const int rv = drmu_atomic_add_prop_generic(da, obj_id, prop_id, value, NULL, NULL);
+
+    if (rv != 0)
+        drmu_warn(drmu_atomic_env(da), "%s: Failed to set obj_id=%#x, prop_id=%#x, val=%" PRId64 ": %s", __func__,
+                 obj_id, prop_id, value, strerror(-rv));
+    return rv;
 }
 
 void
@@ -708,7 +712,7 @@ drmu_atomic_dump_lvl(const drmu_atomic_t * const da, const int lvl)
     if (!drmu_log_lvl_test(log, lvl))
         return;
 
-    drmu_log_lvl(log, lvl, "Atomic %p: refs %d", da, atomic_load(&da->ref_count)+1);
+    drmu_log_lvl(log, lvl, "Atomic %p: refs %d", (const void *)da,atomic_load(&da->ref_count)+1);
     aprop_hdr_dump(du, log, lvl, &da->props);
 }
 
@@ -951,9 +955,12 @@ drmu_atomic_commit_test(const drmu_atomic_t * const da, uint32_t flags, drmu_ato
         aprop_hdr_atomic_fill(&da->props, obj_ids, prop_counts, prop_ids, prop_values);
 
         rv = drmu_ioctl(du, DRM_IOCTL_MODE_ATOMIC, &atomic);
-        if (rv == 0)
+        // Only run callbacks if something was actually committed
+        // Nothing has happened on failure or TEST_ONLY
+        if (rv == 0 && (flags & DRM_MODE_ATOMIC_TEST_ONLY) == 0) {
             drmu_atomic_run_prop_commit_callbacks(da);
-        drmu_atomic_run_commit_callbacks(da);
+            drmu_atomic_run_commit_callbacks(da);
+        }
 
         if (rv  == 0 || !da_fail)
             return rv;
