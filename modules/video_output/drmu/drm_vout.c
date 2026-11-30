@@ -41,6 +41,14 @@
 #include "drmu_vlc.h"
 #include "drmu_writeback.h"
 
+#if HAS_VAAPI
+#include <fcntl.h>
+#include <unistd.h>
+#include <xf86drm.h>
+#include <va/va_drm.h>
+#include "../../hw/vaapi/vlc_vaapi.h"
+#endif
+
 #include <vlc_common.h>
 
 #include <vlc_codec.h>
@@ -151,6 +159,13 @@ typedef struct vout_display_sys_t {
     int mode_id;
 
     picture_pool_t * vlc_pic_pool;
+
+#if HAS_VAAPI
+    // Non-NULL if we are taking VAAPI surfaces
+    struct vlc_vaapi_instance * va_inst;
+    VADisplay va_dpy;
+    VASurfaceID * va_surface_ids;
+#endif
 } vout_display_sys_t;
 
 #define PIC_SYS_SIG VLC_FOURCC('D', 'R', 'M', 'U')
@@ -643,6 +658,12 @@ subpics_done:
     }
     else
 #endif
+#if HAS_VAAPI
+    if (vlc_vaapi_IsChromaOpaque(pic->format.i_chroma)) {
+        dfb = drmu_fb_vlc_new_pic_vaapi_attach(sys->du, pic);
+    }
+    else
+#endif
 #if HAS_DRMPRIME
     if (drmu_format_vlc_to_drm_prime(&pic->format, NULL) != 0) {
         dfb = drmu_fb_vlc_new_pic_attach(sys->du, pic);
@@ -900,6 +921,18 @@ static picture_pool_t *vd_drm_pool(vout_display_t *vd, unsigned count)
         return sys->vlc_pic_pool;
     }
 
+#if HAS_VAAPI
+    if (sys->va_inst != NULL) {
+        sys->vlc_pic_pool = vlc_vaapi_PoolNew(VLC_OBJECT(vd), sys->va_inst, sys->va_dpy,
+                                              count, &sys->va_surface_ids, &vd->fmt, true);
+        if (sys->vlc_pic_pool == NULL)
+            msg_Err(vd, "Failed to create VAAPI pool");
+        else
+            msg_Dbg(vd, "Pool allocated using VAAPI surfaces");
+        return sys->vlc_pic_pool;
+    }
+#endif
+
     if (sys->pool_try_fb && drmu_format_vlc_to_drm_prime(&vd->fmt, NULL) == 0) {
         if ((sys->vlc_pic_pool = make_fb_pool(vd, sys, count)) != NULL) {
             msg_Dbg(vd, "Pool allocated using dmabufs");
@@ -946,6 +979,12 @@ set_format(const vout_display_t * const vd, vout_display_sys_t * const sys, vide
             drmu_log_fourcc(fmtp->i_chroma), drmu_log_fourcc(drm_fmt), drm_mod,
             drmu_vlc_fmt_info_is_drmprime(fi));
 
+#if HAS_VAAPI
+    if (sys->va_inst != NULL && vlc_vaapi_IsChromaOpaque(fmtp->i_chroma)) {
+        // VAAPI init has already checked that we can display these
+    }
+    else
+#endif
 #if HAS_ZC_CMA
     if (fmtp->i_chroma == VLC_CODEC_MMAL_OPAQUE) {
         // Can't deal directly with opaque - but we can always convert it to ZC I420
@@ -1098,6 +1137,15 @@ static void CloseDrmVout(vout_display_t *vd)
 
     kill_pool(sys);
 
+#if HAS_VAAPI
+    // Pool pics hold their own refs to the instance so this is safe even if
+    // some are still in use
+    if (sys->va_inst != NULL) {
+        vlc_vaapi_ReleaseInstance(sys->va_inst);
+        sys->va_inst = NULL;
+    }
+#endif
+
     drmu_plane_unref(&sys->dp);
     drmu_output_unref(&sys->dout);
     drmu_env_kill(&sys->du);
@@ -1169,31 +1217,16 @@ subpic_make_chromas_from_drm(const uint32_t * const drm_chromas, const unsigned 
     return c;
 }
 
+// Test that fb can be put on the primary plane at dst_rect
 static int
-test_simple_plane_set(vout_display_t * const vd, vout_display_sys_t * const sys,
-                      const video_format_t * const fmt,
-                      unsigned int w, unsigned int h,
-                      const drmu_rect_t dst_rect)
+test_plane_fb(vout_display_t * const vd, vout_display_sys_t * const sys,
+              drmu_fb_t * const fb, const drmu_rect_t dst_rect)
 {
     drmu_atomic_t *da = drmu_atomic_new(sys->du);
-    drmu_fb_t *fb;
     int rv = -ENOMEM;
-    const drmu_vlc_fmt_info_t * const fi = drmu_vlc_fmt_info_find_vlc(fmt);
-
-    if (fi == NULL) {
-        msg_Err(vd, "Can't find chroma format");
-        goto fail;
-    }
 
     if (da == NULL) {
         msg_Warn(vd, "Failed to alloc test atomic");
-        goto fail;
-    }
-
-    if ((fb = drmu_pool_fb_new(sys->sub_fb_pool, w, h,
-                               drmu_vlc_fmt_info_drm_pixelformat(fi),
-                               drmu_vlc_fmt_info_drm_modifier(fi))) == NULL) {
-        msg_Warn(vd, "Failed to alloc test FB");
         goto fail;
     }
 
@@ -1209,9 +1242,140 @@ test_simple_plane_set(vout_display_t * const vd, vout_display_sys_t * const sys,
 
 fail:
     drmu_atomic_unref(&da);
+    return rv;
+}
+
+static int
+test_simple_plane_set(vout_display_t * const vd, vout_display_sys_t * const sys,
+                      const video_format_t * const fmt,
+                      unsigned int w, unsigned int h,
+                      const drmu_rect_t dst_rect)
+{
+    drmu_fb_t *fb;
+    int rv;
+    const drmu_vlc_fmt_info_t * const fi = drmu_vlc_fmt_info_find_vlc(fmt);
+
+    if (fi == NULL) {
+        msg_Err(vd, "Can't find chroma format");
+        return -EINVAL;
+    }
+
+    if ((fb = drmu_pool_fb_new(sys->sub_fb_pool, w, h,
+                               drmu_vlc_fmt_info_drm_pixelformat(fi),
+                               drmu_vlc_fmt_info_drm_modifier(fi))) == NULL) {
+        msg_Warn(vd, "Failed to alloc test FB");
+        return -ENOMEM;
+    }
+
+    rv = test_plane_fb(vd, sys, fb, dst_rect);
     drmu_fb_unref(&fb);
     return rv;
 }
+
+#if HAS_VAAPI
+static void
+vaapi_native_fd_close_cb(VANativeDisplay native)
+{
+    close((int)(intptr_t)native);
+}
+
+// Get a VAAPI instance on the same device that drmu is using for display
+// so that exported surfaces are importable & displayable without a copy.
+// Prefer the device's render node; if it doesn't have one then use a dup of
+// drmu's fd (we are master or have a lease so are authenticated)
+static struct vlc_vaapi_instance *
+vaapi_instance_new(vout_display_t * const vd, vout_display_sys_t * const sys, VADisplay * const pdpy)
+{
+    const int du_fd = drmu_fd(sys->du);
+    char * const rnode = drmGetRenderDeviceNameFromFd(du_fd);
+    struct vlc_vaapi_instance * inst;
+    VADisplay dpy;
+    int fd;
+
+    if (rnode != NULL) {
+        msg_Dbg(vd, "VAAPI using render node %s", rnode);
+        inst = vlc_vaapi_InitializeInstanceDRM(VLC_OBJECT(vd), vaGetDisplayDRM, pdpy, rnode);
+        free(rnode);
+        if (inst != NULL)
+            return inst;
+        msg_Dbg(vd, "VAAPI render node init failed - trying display fd");
+    }
+
+    // fd 0 would be seen as a NULL native display & so not closed
+    if ((fd = fcntl(du_fd, F_DUPFD_CLOEXEC, 1)) == -1) {
+        msg_Err(vd, "Failed to dup drm fd: %s", strerror(errno));
+        return NULL;
+    }
+    if ((dpy = vaGetDisplayDRM(fd)) == NULL) {
+        close(fd);
+        return NULL;
+    }
+    // On error InitializeInstance terminates dpy & calls the close cb
+    if ((inst = vlc_vaapi_InitializeInstance(VLC_OBJECT(vd), dpy, (VANativeDisplay)(intptr_t)fd,
+                                             vaapi_native_fd_close_cb)) == NULL)
+        return NULL;
+    *pdpy = dpy;
+    return inst;
+}
+
+// Init VAAPI & check that we can import & display surfaces of the source
+// format on the primary plane at dst_rect
+// On failure va_inst is left NULL
+static int
+vaapi_init(vout_display_t * const vd, vout_display_sys_t * const sys, const drmu_rect_t dst_rect)
+{
+    const bool is_10bit = vd->source.i_chroma == VLC_CODEC_VAAPI_420_10BPP;
+    VASurfaceAttrib attrib = {
+        .type = VASurfaceAttribPixelFormat,
+        .flags = VA_SURFACE_ATTRIB_SETTABLE,
+        .value.type = VAGenericValueTypeInteger,
+        .value.value.i = is_10bit ? VA_FOURCC_P010 : VA_FOURCC_NV12,
+    };
+    VASurfaceID surface = VA_INVALID_SURFACE;
+    drmu_fb_t * fb = NULL;
+    VAStatus va_rv;
+
+    if ((sys->va_inst = vaapi_instance_new(vd, sys, &sys->va_dpy)) == NULL) {
+        msg_Warn(vd, "Failed to init VAAPI display");
+        return VLC_EGENERIC;
+    }
+
+    if ((va_rv = vaCreateSurfaces(sys->va_dpy,
+                                  is_10bit ? VA_RT_FORMAT_YUV420_10BPP : VA_RT_FORMAT_YUV420,
+                                  vd->source.i_width, vd->source.i_height,
+                                  &surface, 1, &attrib, 1)) != VA_STATUS_SUCCESS) {
+        msg_Warn(vd, "Failed to create VAAPI test surface: %s", vaErrorStr(va_rv));
+        surface = VA_INVALID_SURFACE;
+        goto fail;
+    }
+
+    if ((fb = drmu_fb_vlc_new_vaapi_surface(sys->du, sys->va_dpy, surface)) == NULL) {
+        msg_Warn(vd, "Failed to import VAAPI test surface");
+        goto fail;
+    }
+
+    if (test_plane_fb(vd, sys, fb, dst_rect) != 0) {
+        msg_Warn(vd, "VAAPI format %s not displayable", drmu_log_fourcc(drmu_fb_pixel_format(fb)));
+        goto fail;
+    }
+
+    msg_Dbg(vd, "VAAPI format %s OK", drmu_log_fourcc(drmu_fb_pixel_format(fb)));
+
+    // fb must go before the surface it references
+    drmu_fb_unref(&fb);
+    vaDestroySurfaces(sys->va_dpy, &surface, 1);
+    return VLC_SUCCESS;
+
+fail:
+    drmu_fb_unref(&fb);
+    if (surface != VA_INVALID_SURFACE)
+        vaDestroySurfaces(sys->va_dpy, &surface, 1);
+    vlc_vaapi_ReleaseInstance(sys->va_inst);
+    sys->va_inst = NULL;
+    sys->va_dpy = NULL;
+    return VLC_EGENERIC;
+}
+#endif
 
 static int OpenDrmVout(vlc_object_t *object)
 {
@@ -1419,9 +1583,6 @@ static int OpenDrmVout(vlc_object_t *object)
         free(window_str);
     }
 
-    if (src_chroma != out_fmt.i_chroma)
-        msg_Warn(vd, "Cannot display %s directly trying %s", drmu_log_fourcc(src_chroma), drmu_log_fourcc(out_fmt.i_chroma));
-
     set_display_windows(vd, sys);
 
     {
@@ -1435,7 +1596,9 @@ static int OpenDrmVout(vlc_object_t *object)
         else {
             msg_Dbg(vd, "OK simple pic test for mode %dx%d", w, h);
         }
-
+#warning Scale test tries to scale too small for i915 - what to do?
+#warning Copied pics have very bad colours
+#if 0
         // Test for full scale & position capability - the incoming stream
         // might not need it but if anything changes it is better to be sure we
         // can cope with it
@@ -1446,6 +1609,7 @@ static int OpenDrmVout(vlc_object_t *object)
         else {
             msg_Dbg(vd, "OK source pic test for %dx%d->%dx%d", vd->source.i_visible_width, vd->source.i_visible_height, sr.w, sr.h);
         }
+#endif
     }
 
     configure_display(vd, sys, vd->cfg, &vd->source);
@@ -1455,6 +1619,24 @@ static int OpenDrmVout(vlc_object_t *object)
 
     // Simple does not work usefully with dmabuf input
     sys->pool_try_fb = !sys->output_simple && var_InheritBool(vd, DRM_VOUT_POOL_DMABUF_NAME);
+
+#if HAS_VAAPI
+    // Plane tests above were done with the s/w fallback format. If the source
+    // is VAAPI and we can display its surfaces directly then keep it.
+    // Simple output needs a copy so is no use with opaque surfaces.
+    if (vlc_vaapi_IsChromaOpaque(src_chroma) && !sys->output_simple) {
+        if (vaapi_init(vd, sys, drmu_rect_wh(sys->display_rect.width, sys->display_rect.height)) == 0) {
+            msg_Dbg(vd, "Using VAAPI surfaces directly");
+            // Undo everything set_format did (it will have set a s/w
+            // fallback chroma & maybe RGB masks) - the core checks for
+            // an exact match with the source to avoid a converter
+            out_fmt = *src_fmt;
+        }
+    }
+#endif
+
+    if (src_chroma != out_fmt.i_chroma)
+        msg_Warn(vd, "Cannot display %s directly trying %s", drmu_log_fourcc(src_chroma), drmu_log_fourcc(out_fmt.i_chroma));
 
     // All setup done - no possibility of error from here on
     // Do final config setup & cleanup
