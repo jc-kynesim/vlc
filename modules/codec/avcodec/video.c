@@ -328,12 +328,14 @@ static int lavc_GetVideoFormat(decoder_t *dec, video_format_t *restrict fmt,
             case AV_PIX_FMT_NV12:
                 fmt->i_chroma = VLC_CODEC_DRM_PRIME_NV12;
                 break;
+#ifdef HAVE_AV_PIX_FMT_RPI4
             case AV_PIX_FMT_RPI4_8:
                 fmt->i_chroma = VLC_CODEC_DRM_PRIME_SAND8;
                 break;
             case AV_PIX_FMT_RPI4_10:
                 fmt->i_chroma = VLC_CODEC_DRM_PRIME_SAND30;
                 break;
+#endif
             default:
                 break;
         }

@@ -170,6 +170,7 @@ static int DrmPrimeCreate(vlc_va_t *va, struct vlc_va_cfg *cfg)
         case AV_PIX_FMT_YUV420P:
             fmt_out->i_chroma = VLC_CODEC_DRM_PRIME_I420;
             break;
+#ifdef HAVE_AV_PIX_FMT_RPI4
         case AV_PIX_FMT_RPI4_8:
             fmt_out->i_chroma = VLC_CODEC_DRM_PRIME_SAND8;
             break;
@@ -177,6 +178,7 @@ static int DrmPrimeCreate(vlc_va_t *va, struct vlc_va_cfg *cfg)
         case AV_PIX_FMT_YUV420P10LE:  // When probing this is the swfmt given
             fmt_out->i_chroma = VLC_CODEC_DRM_PRIME_SAND30;
             break;
+#endif
         default:
             msg_Warn(va, "Unexpected sw_pix_fmt: %d", ctx->sw_pix_fmt);
             /* FALLTHRU */
