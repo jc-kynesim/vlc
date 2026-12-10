@@ -322,6 +322,7 @@ static int lavc_GetVideoFormat(decoder_t *dec, video_format_t *restrict fmt,
 #warning This must be the wrong way to do this
         switch (sw_pix_fmt)
         {
+            case AV_PIX_FMT_YUVJ420P:
             case AV_PIX_FMT_YUV420P:
                 fmt->i_chroma = VLC_CODEC_DRM_PRIME_I420;
                 break;

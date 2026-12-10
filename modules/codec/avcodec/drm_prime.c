@@ -167,6 +167,7 @@ static int DrmPrimeCreate(vlc_va_t *va, struct vlc_va_cfg *cfg)
     // the format in the drm prime descriptor
     switch (ctx->sw_pix_fmt)
     {
+        case AV_PIX_FMT_YUVJ420P:
         case AV_PIX_FMT_YUV420P:
             fmt_out->i_chroma = VLC_CODEC_DRM_PRIME_I420;
             break;
