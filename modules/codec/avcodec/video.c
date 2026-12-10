@@ -161,6 +161,16 @@ static uint32_t ffmpeg_CodecTag( vlc_fourcc_t fcc )
     return p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24);
 }
 
+/* Number of date ticks per frame - fields for field based codecs (e.g. h264) */
+static inline unsigned int ticks_per_frame(const AVCodecContext *ctx)
+{
+#if LIBAVCODEC_VERSION_CHECK( 60, 12, 100 )
+    return ctx->codec_descriptor->props & AV_CODEC_PROP_FIELDS ? 2 : 1;
+#else
+    return __MAX(1, ctx->ticks_per_frame);
+#endif
+}
+
 /* Codecs whose decoder keeps a persistent state (image canvas and/or palette)
  * updated as deltas from one frame to the next, and which emit keyframes very
  * rarely. Dropping a frame corrupts all subsequent output until the next
@@ -422,11 +432,12 @@ static int lavc_UpdateVideoFormat(decoder_t *dec, AVCodecContext *ctx,
     decoder_sys_t *p_sys = dec->p_sys;
 
     /* always have date in fields/ticks units */
+    /* Must match the tick count used in interpolate_next_pts */
     if(p_sys->pts.i_divider_num)
-        date_Change(&p_sys->pts, fmt_out.i_frame_rate,
+        date_Change(&p_sys->pts, fmt_out.i_frame_rate * ticks_per_frame(ctx),
                                  fmt_out.i_frame_rate_base);
     else
-        date_Init(&p_sys->pts, fmt_out.i_frame_rate,
+        date_Init(&p_sys->pts, fmt_out.i_frame_rate * ticks_per_frame(ctx),
                                fmt_out.i_frame_rate_base);
 
     fmt_out.p_palette = dec->fmt_out.video.p_palette;
@@ -1158,11 +1169,7 @@ static vlc_tick_t interpolate_next_pts( decoder_t *p_dec, AVFrame *frame )
         date_Get( &p_sys->pts ) == VLC_TICK_INVALID )
         return VLC_TICK_INVALID;
 
-#if LIBAVCODEC_VERSION_CHECK( 60, 12, 100 )
-    int i_tick = p_context->codec_descriptor->props & AV_CODEC_PROP_FIELDS ? 2 : 1;
-#else
-    int i_tick = p_context->ticks_per_frame;
-#endif
+    int i_tick = ticks_per_frame(p_context);
 
     /* interpolate the next PTS */
     return date_Increment( &p_sys->pts, i_tick + frame->repeat_pict );
