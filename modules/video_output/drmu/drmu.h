@@ -54,6 +54,8 @@ typedef struct drmu_env_s drmu_env_t;
 struct drm_log_env_s;
 typedef struct drmu_log_env_s drmu_log_env_t;
 
+struct drmu_buf_s;
+
 // HDR enums is copied from linux include/linux/hdmi.h (strangely not part of uapi)
 enum hdmi_metadata_type
 {
@@ -72,6 +74,12 @@ typedef enum drmu_isset_e {
     DRMU_ISSET_NULL,       // Thing is empty
     DRMU_ISSET_SET,        // Thing has valid data
 } drmu_isset_t;
+
+typedef enum drmu_tri_e {
+    DRMU_TRI_UNKNOWN = -1,
+    DRMU_TRI_FALSE = 0,
+    DRMU_TRI_TRUE = 1,
+} drmu_tri_t;
 
 // Blob
 
@@ -97,8 +105,13 @@ typedef drmu_prop_enum_t drmu_prop_bitmask_t;
 
 // Ptr to value of the named enum/bit, NULL if not found or pen == NULL. If bitmask then bit number
 const uint64_t * drmu_prop_enum_value(const drmu_prop_enum_t * const pen, const char * const name);
+// Value to name, NULL if not found
+const char * drmu_prop_enum_value_name(const drmu_prop_enum_t * const pen, const uint64_t val);
 // Bitmask only - value as a (single-bit) bitmask - 0 if not found or not bitmask or pen == NULL
 uint64_t drmu_prop_bitmask_value(const drmu_prop_enum_t * const pen, const char * const name);
+// Retrieve the nth name, value pair. Sort order undefined.
+// Returns -EINVAL if pen == NULL, -ENOENT if no nth pair, 0 if OK
+int drmu_prop_enum_n(const drmu_prop_enum_t * const pen, unsigned int n, uint64_t *pVal, const char **pName);
 
 uint32_t drmu_prop_enum_id(const drmu_prop_enum_t * const pen);
 #define drmu_prop_bitmask_id drmu_prop_enum_id
@@ -173,6 +186,9 @@ drmu_fb_t * drmu_fb_realloc_dumb(drmu_env_t * const du, drmu_fb_t * dfb, uint32_
 drmu_fb_t * drmu_fb_realloc_dumb_mod(drmu_env_t * const du, drmu_fb_t * dfb, uint32_t w, uint32_t h, const uint32_t format, const uint64_t mod);
 // Try to reset geometry to these values
 // True if done, false if not
+// If done then all other per-use state (crop, colour info, chroma siting,
+// orientation, pixel blend mode, hdr metadata) is reset to the same defaults
+// as a newly allocated fb
 bool drmu_fb_try_reuse(drmu_fb_t * dfb, uint32_t w, uint32_t h, const uint32_t format, const uint64_t mod);
 void drmu_fb_unref(drmu_fb_t ** const ppdfb);
 drmu_fb_t * drmu_fb_ref(drmu_fb_t * const dfb);
@@ -247,6 +263,7 @@ static inline bool drmu_broadcast_rgb_is_set(const drmu_broadcast_rgb_t x) {retu
 void drmu_fb_color_set(drmu_fb_t *const dfb, const drmu_color_encoding_t enc, const drmu_color_range_t range, const drmu_colorspace_t space);
 void drmu_fb_chroma_siting_set(drmu_fb_t *const dfb, const drmu_chroma_siting_t siting);
 void drmu_fb_int_on_delete_set(drmu_fb_t *const dfb, drmu_fb_on_delete_fn fn, void * v);
+void drmu_fb_int_buf_set(drmu_fb_t *const dfb, const unsigned int obj_idx, struct drmu_buf_s * const dbuf);
 void drmu_fb_int_bo_set(drmu_fb_t *const dfb, const unsigned int obj_idx, drmu_bo_t * const bo);
 void drmu_fb_int_layer_set(drmu_fb_t *const dfb, unsigned int i, unsigned int obj_idx, uint32_t pitch, uint32_t offset);
 void drmu_fb_int_layer_mod_set(drmu_fb_t *const dfb, unsigned int i, unsigned int obj_idx, uint32_t pitch, uint32_t offset, uint64_t modifier);
@@ -299,6 +316,96 @@ int drmu_fb_out_fence_wait(drmu_fb_t * const fb, const int timeout_ms);
 // Take the fence fd. Resets fb fence fd. User is now responsible for closing it.
 int drmu_fb_out_fence_take_fd(drmu_fb_t * const fb);
 
+// --------------------------------------------------------
+
+struct drmu_buf_s;
+struct drmu_benv_s;
+
+typedef struct drmu_buf_s drmu_buf_t;
+typedef struct drmu_benv_s drmu_benv_t;
+
+typedef struct drmu_fb_alloc_fns_s {
+    // env      allocation env
+    // bpp      bits per pixel (multiple of 8)
+    // pWidth   pointer to width, may be updated if rounding required for some reason
+    // pHeight  pointer to height, may be updated if rounding required for some reason
+    // pSize    set to total size
+    //
+    // Returns buffer env
+    void * (* alloc_buf)(void * env, unsigned int bpp, unsigned int * pWidth, unsigned int *pHeight,
+                         unsigned int * pPitch, size_t * pSize);
+
+    // Called once
+    void * (* buf_mmap)(void * buf, size_t size);
+    drmu_bo_t * (* buf_bo)(void * buf);
+    int (* buf_fd)(void * buf);
+
+    int (* sync)(void * buf, int fd, void * map, size_t size, unsigned int flags);
+
+    // Called before buf_free to match the buf_xxx calls (NIF (null) is OK)
+    void (* rel_mmap)(void * buf, void * map, size_t size);
+    void (* rel_bo)(void * buf, drmu_bo_t * bo);
+    void (* rel_fd)(void * buf, int fd);
+
+    void (* buf_free)(void * v);
+
+    void (* env_free)(void * v);
+} drmu_fb_alloc_fns_t;
+
+// Trivial function bodies
+void * drmu_benv_alloc_buf_none(void * env, unsigned int bpp, unsigned int * pWidth, unsigned int *pHeight,
+                                unsigned int * pPitch, size_t * pSize);
+void * drmu_benv_buf_mmap_none(void * buf, size_t size);
+drmu_bo_t * drmu_benv_buf_bo_none(void * buf);
+int drmu_benv_buf_fd_none(void * buf);
+int drmu_benv_sync_none(void * buf, int fd, void * map, size_t size, unsigned int flags);
+int drmu_benv_sync_fd(void * buf, int fd, void * map, size_t size, unsigned int flags);
+void drmu_benv_rel_mmap_unmap(void * buf, void * map, size_t size);
+void drmu_benv_rel_bo_nop(void * buf, drmu_bo_t * bo);
+void drmu_benv_rel_bo_unref(void * buf, drmu_bo_t * bo);
+void drmu_benv_rel_fd_nop(void * buf, int fd);
+void drmu_benv_rel_fd_close(void * buf, int fd);
+void drmu_benv_buf_free_none(void * v);
+void drmu_benv_env_free_none(void * v);
+
+void drmu_benv_unref(drmu_benv_t ** const ppBenv);
+drmu_benv_t * drmu_benv_ref(drmu_benv_t * const benv);
+drmu_benv_t * drmu_benv_new(drmu_env_t * const du, const drmu_fb_alloc_fns_t * const fns, void * const fn_v);
+
+// Simple buf without allocator
+drmu_buf_t * drmu_buf_new_fake(void);
+
+drmu_buf_t * drmu_buf_new(drmu_benv_t * const benv, unsigned int bpp,
+                          unsigned int * pWidth, unsigned int * pHeight,
+                          unsigned int * pPitch);
+void drmu_buf_unref(drmu_buf_t ** ppDbuf);
+
+drmu_bo_t * drmu_buf_bo(drmu_buf_t * const dbuf);
+int drmu_buf_fd(drmu_buf_t * const dbuf);
+void * drmu_buf_mmap(drmu_buf_t * const dbuf);
+size_t drmu_buf_size(const drmu_buf_t * const dbuf);
+
+// For all set operations, the buf release op is called on the previous value
+// and the new value is stored. No extra refs are taken as it is unknown what
+// the buffer rel op does. It is up to the caller to manage correct ref
+// counting
+void drmu_buf_bo_set(drmu_buf_t * const dbuf, drmu_bo_t * const bo);
+void drmu_buf_fd_set(drmu_buf_t * const dbuf, const int fd);
+void drmu_buf_mmap_set(drmu_buf_t * const dbuf, void * const map, const size_t size);
+
+int drmu_buf_sync(drmu_buf_t * const dbuf, const unsigned int flags);
+
+// Allocate planes in multiple buffers each with a zero offset. (Otherwise all
+// planes are allocated in a single object with offsets to each plane)
+#define DRMU_FB_ALLOC_FLAG_MULTI  1
+
+drmu_fb_t * drmu_fb_new_alloc_multi(drmu_env_t * const du, drmu_benv_t * const benv,
+                                    uint32_t w, uint32_t h,
+                                    const uint32_t format, const uint64_t mod, const unsigned flags);
+
+// ---------------------------------------------------------
+
+
 // Object Id
 
 struct drmu_propinfo_s;
@@ -307,14 +414,6 @@ uint32_t drmu_prop_object_value(const drmu_prop_object_t * const obj);
 void drmu_prop_object_unref(drmu_prop_object_t ** ppobj);
 drmu_prop_object_t * drmu_prop_object_new_propinfo(drmu_env_t * const du, const uint32_t obj_id, const struct drmu_propinfo_s * const pi);
 int drmu_atomic_add_prop_object(struct drmu_atomic_s * const da, drmu_prop_object_t * obj, uint32_t val);
-
-// Props
-
-// Grab all the props of an object and add to an atomic
-// * Does not add references to any properties (BO or FB) currently, it maybe
-//   should but if so we need to avoid accidentally closing BOs that we inherit
-//   from outside when we delete the atomic.
-int drmu_atomic_obj_add_snapshot(struct drmu_atomic_s * const da, const uint32_t objid, const uint32_t objtype);
 
 // CRTC
 
@@ -345,6 +444,9 @@ drmu_mode_simple_params_t drmu_crtc_mode_simple_params(const drmu_crtc_t * const
 
 int drmu_atomic_crtc_add_modeinfo(struct drmu_atomic_s * const da, drmu_crtc_t * const dc, const struct drm_mode_modeinfo * const modeinfo);
 int drmu_atomic_crtc_add_active(struct drmu_atomic_s * const da, drmu_crtc_t * const dc, unsigned int val);
+// background color.
+bool drmu_crtc_has_background_color(const drmu_crtc_t * const dc);
+int drmu_atomic_crtc_add_background_color(struct drmu_atomic_s * const da, drmu_crtc_t * const dc, const drmu_rgba_t rgba);
 
 bool drmu_crtc_is_claimed(const drmu_crtc_t * const dc);
 void drmu_crtc_unref(drmu_crtc_t ** const ppdc);
@@ -361,6 +463,11 @@ int drmu_atomic_conn_add_hdr_metadata(struct drmu_atomic_s * const da, drmu_conn
 bool drmu_conn_has_hi_bpc(const drmu_conn_t * const dn);
 // False set max_bpc to 8, true max value
 int drmu_atomic_conn_add_hi_bpc(struct drmu_atomic_s * const da, drmu_conn_t * const dn, bool hi_bpc);
+
+// Is this connector attached to a live display?
+// This is a stored state from startup and does not track the actual state
+// N.B. Returns a tristate value
+drmu_tri_t drmu_conn_is_live(const drmu_conn_t * const dn);
 
 int drmu_atomic_conn_add_colorspace(struct drmu_atomic_s * const da, drmu_conn_t * const dn, const drmu_colorspace_t colorspace);
 int drmu_atomic_conn_add_broadcast_rgb(struct drmu_atomic_s * const da, drmu_conn_t * const dn, const drmu_broadcast_rgb_t bcrgb);
@@ -435,6 +542,12 @@ bool drmu_plane_format_check(const drmu_plane_t * const dp, const uint32_t forma
 unsigned int drmu_plane_rotation_mask(const drmu_plane_t * const dp);
 // Is rot a valid rotation for this plane?
 bool drmu_plane_rotation_valid(const drmu_plane_t * const dp, const unsigned int rot);
+
+// Iterate through all formats and modifiers (will always group modifiers
+// with their format)
+// Set *pIter to 0 at init
+// Returns false when none left
+bool drmu_plane_format_iter(const drmu_plane_t * const dp, uint32_t * const pFormat, uint64_t * const pMod, uint32_t * const pIter);
 
 // Alpha: -1 = no not set, 0 = transparent, 0xffff = opaque
 #define DRMU_PLANE_ALPHA_UNSET                  (-1)
@@ -590,6 +703,23 @@ int drmu_atomic_env_restore_add_snapshot(struct drmu_atomic_s ** const ppda);
 // a poll shutdown function. Leaves restore disabled.
 void drmu_env_int_restore(drmu_env_t * const du);
 
+// Module name & version info
+const char * drmu_env_name(const drmu_env_t * const du);
+const char * drmu_env_desc(const drmu_env_t * const du);
+int drmu_env_ver_major(const drmu_env_t * const du);
+int drmu_env_ver_minor(const drmu_env_t * const du);
+int drmu_env_ver_patch(const drmu_env_t * const du);
+
+// Get capability
+//
+// Returns
+// -ve      Error
+// INT_MAX  Capability value >= INT_MAX
+// +ve      Capability value
+//
+// pValue may be NULL. If not NULL is set to the full 64bit value.
+int drmu_env_get_cap(drmu_env_t * const du, const uint64_t cap, uint64_t * const pValue);
+
 // Open a drmu environment with the drm fd
 // Takes a logging structure so early errors can be reported. The logging
 // environment is copied so does not have to be valid for greater than the
@@ -660,7 +790,11 @@ int drmu_atomic_commit_test(const drmu_atomic_t * const da, uint32_t flags, drmu
 
 // Add a callback that occurs when the atomic has been committed
 // This will occur on flip if atomic queued via _atomic_queue - if multiple
-// atomics are queued before flip then all fill occur on the same flip
+// atomics are queued before flip then all will occur on the same flip
+// Not called by _atomic_commit if the commit fails or is TEST_ONLY.
+// If queued then it is called exactly once: on successful commit or when
+// the queue abandons the atomic (commit failure, queue shutdown, or the
+// atomic being empty, dropped or replaced - see drmu_queue_queue_tagged)
 // If cb is 0 then NOP
 typedef void drmu_atomic_commit_fn(void * v);
 int drmu_atomic_add_commit_callback(drmu_atomic_t * const da, drmu_atomic_commit_fn * const cb, void * const v);

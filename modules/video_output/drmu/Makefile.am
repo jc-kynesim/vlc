@@ -26,6 +26,8 @@ libdrm_vout_plugin_la_SOURCES = video_output/drmu/drm_vout.c \
 	video_output/drmu/drmu_poll.h \
 	video_output/drmu/drmu_pool.c \
 	video_output/drmu/drmu_pool.h \
+	video_output/drmu/drmu_props.c \
+	video_output/drmu/drmu_props.h \
 	video_output/drmu/drmu_scan.c \
 	video_output/drmu/drmu_scan.h \
 	video_output/drmu/drmu_vlc_fmts.c \

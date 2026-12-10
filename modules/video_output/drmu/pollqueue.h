@@ -33,9 +33,6 @@ struct polltask *polltask_new_timer(struct pollqueue *const pq,
 // Callback may occur whilst this is in progress but will not occur
 // once it is done. (*ppt is nulled only once the callback can not occur)
 // May be called in a polltask callback
-// If called from outside the polltask thread and this causes the pollqueue
-// to be deleted then it will wait for the polltask thread to terminate
-// before returning.
 void polltask_delete(struct polltask **const ppt);
 
 // Queue a polltask
@@ -69,11 +66,19 @@ void pollqueue_unref(struct pollqueue **const ppq);
 // before returning. *ppq is not set to NULL until after the polltask thread
 // has terminated so it is safe for use by any remaining polltasks (e.g. for
 // creating other tasks that need to complete before finishing.)
-void pollqueue_finish(struct pollqueue **const ppq);
+//
+// Cannot be used from a polltask callback on this pollqueue as it would
+// have to wait for itself - returns -EDEADLK if tried.
+//
+// Returns:
+//  -ve Error. *ppq is left unchanged and is still a reference to the Q
+//      -EDEADLK  Called from the pollqueue thread.
+//   0  Pollqueue finished, *ppq = NULL
+int pollqueue_finish(struct pollqueue **const ppq);
 
 // As pollqueue_finish but with timeout
 // Returns:
-//  -ve Error
+//  -ve Error. As pollqueue_finish
 //   0  Pollqueue finished within timeout. As pollqueue_finish
 //   1  Timeout. *ppq is left unchanged is still a reference to the Q
 //      i.e. another _unref or _finish call is required to shutdown

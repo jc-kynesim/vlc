@@ -45,21 +45,28 @@
 
 #define PEL(_C, _bits, _off) {.chan = CHAN_##_C, .bits = _bits, .off = _off}
 
-#define FMT_ONE_422_NAMED_PKLO(_name, CA, CB, CC, CD, bits, pk)\
+// All these macros have the channels with CA in gthe low bits
+// Beware that drm fourcc bit descriptions are high bit first
+// so whilst CA,CB... follow the normal naming order for the #defines
+// they need to be inverted if reading the bit descriptions.
+
+#define FMT_ONE_422_NAMED_PKHI(_name, CA, CB, CC, CD, bits, pk)\
     { .fourcc = DRM_FORMAT_##_name,\
-      .bpp = (pk) * 2,\
+      .bpp = (pk) * 4,\
       .bit_depth = (bits),\
       .plane_count = 1,\
       .is_yuv = 1,\
       .chans = C_422,\
       .planes = {{\
             .bpg = ((pk) / 8) * 4,\
-            .xdiv = 1, .ydiv = 1,\
-            .pels = {PEL(CA, bits, 0), PEL(CB, bits, (pk)), PEL(CC, bits, (pk) * 2), PEL(CD, bits, (pk) * 3)}}},\
+            .xdiv = 2, .ydiv = 1,\
+            .pels = {PEL(CA, (bits), (pk) - (bits)), PEL(CB, (bits), (pk) * 2 - (bits)),\
+                     PEL(CC, (bits), (pk) * 3 - (bits)), PEL(CD, (bits), (pk) * 4 - (bits))}}},\
       .chroma_siting = SITING_SY_1,\
       .name=#_name,\
     }
-#define FMT_ONE_422(CA, CB, CC, CD, bits) FMT_ONE_422_NAMED_PKLO(CA##CB##CC##CD, CA, CB, CC, CD, bits, ((bits + 7) & ~7))
+#define FMT_ONE_422_NAMED(_name, CA, CB, CC, CD, bits) FMT_ONE_422_NAMED_PKHI(_name, CA, CB, CC, CD, bits, ((bits) + 7) & ~7)
+#define FMT_ONE_422(CA, CB, CC, CD, bits) FMT_ONE_422_NAMED(CA##CB##CC##CD, CA, CB, CC, CD, bits)
 
 #define  FMT_ONE_4_NAMED(_name, CA, CB, CC, CD, NA, NB, NC, ND)\
     { .fourcc = DRM_FORMAT_##_name,\
@@ -92,6 +99,38 @@
       .name=#_name,\
     }
 #define  FMT_ONE_3(CA, CB, CC, NA, NB, NC) FMT_ONE_3_NAMED(CA##CB##CC##NA##NB##NC, CA, CB, CC, NA, NB, NC)
+
+#define  FMT_ONE_2_NAMED(_name, CA, CB, NA, NB)\
+    { .fourcc = DRM_FORMAT_##_name,\
+      .bpp = (NA + NB),\
+      .bit_depth = NA,\
+      .plane_count = 1,\
+      .is_yuv = CTST_##CA || CTST_##CB,\
+      .chans = C_444,\
+      .planes = {{\
+            .bpg = (NA + NB) / 8,\
+            .xdiv = 1, .ydiv = 1,\
+            .pels = {PEL(CB, NB, 0), PEL(CA, NA, NB)}}},\
+      .chroma_siting = SITING_SY_1,\
+      .name=#_name,\
+    }
+#define  FMT_ONE_2(CA, CB, NA, NB) FMT_ONE_2_NAMED(CA##CB##NA##NB, CA, CB, NA, NB)
+
+#define  FMT_ONE_1_NAMED(_name, CA, NA)\
+    { .fourcc = DRM_FORMAT_##_name,\
+      .bpp = (NA),\
+      .bit_depth = NA,\
+      .plane_count = 1,\
+      .is_yuv = CTST_##CA,\
+      .chans = C_444,\
+      .planes = {{\
+            .bpg = (NA) / 8,\
+            .xdiv = 1, .ydiv = 1,\
+            .pels = {PEL(CA, NA, 0)}}},\
+      .chroma_siting = SITING_SY_1,\
+      .name=#_name,\
+    }
+#define  FMT_ONE_1(CA, NA) FMT_ONE_1_NAMED(CA##NA, CA, NA)
 
 #define  FMT_NV_PKHI(_name, CA, CB, CC, bits, _sx, _sy, pk)\
     { .fourcc = DRM_FORMAT_##_name,\
@@ -139,12 +178,45 @@
     }
 #define  FMT_TRI(name, CA, CB, CC, bits, SX, SY) FMT_TRI_PKLO(name, CA, CB, CC, (bits), SX, SY, (((bits) + 7) & ~7))
 
+#define  FMT_TRI_PKHI(_name, CA, CB, CC, bits, _sx, _sy, pk)\
+    { .fourcc = DRM_FORMAT_##_name,\
+      .bpp = (pk),\
+      .bit_depth = (bits),\
+      .plane_count = 3,\
+      .is_yuv = CTST_##CA || CTST_##CB || CTST_##CC,\
+      .chans = C_XY((_sx), (_sy)),\
+      .planes = {{\
+          .bpg = (pk) / 8,\
+          .xdiv = 1, .ydiv = 1,\
+          .pels = {PEL(CA, (bits), (pk) - (bits))}},\
+      {\
+          .bpg = (pk) / 8,\
+          .xdiv = (_sx), .ydiv = (_sy),\
+          .pels = {PEL(CB, (bits), (pk) - (bits))}},\
+      {\
+          .bpg = (pk) / 8,\
+          .xdiv = (_sx), .ydiv = (_sy),\
+          .pels = {PEL(CC, (bits), (pk) - (bits))}}\
+      },\
+      .chroma_siting = SITING_SY_##_sy,\
+      .name=#_name,\
+    }
+#define  FMT_TRI_HI(name, CA, CB, CC, bits, SX, SY) FMT_TRI_PKHI(name, CA, CB, CC, (bits), SX, SY, (((bits) + 7) & ~7))
+
 static
 // Not const when creating the sorted version 'cos we sort in place
 #if !BUILD_MK_SORTED_FMTS_H
 const
 #endif
 drmu_fmt_info_t format_info[] = {
+    FMT_ONE_1(R, 8),
+    FMT_ONE_1(R, 16),
+
+    FMT_ONE_2(G, R, 8, 8),
+    FMT_ONE_2(G, R, 16, 16),
+    FMT_ONE_2(R, G, 8, 8),
+    FMT_ONE_2(R, G, 16, 16),
+
     FMT_ONE_4(X, R, G, B, 1, 5, 5, 5),
     FMT_ONE_4(X, B, G, R, 1, 5, 5, 5),
     FMT_ONE_4(R, G, B, X, 5, 5, 5, 1),
@@ -194,6 +266,14 @@ drmu_fmt_info_t format_info[] = {
     FMT_ONE_4(R, G, B, A, 10, 10, 10, 2),
     FMT_ONE_4(B, G, R, A, 10, 10, 10, 2),
 
+    FMT_ONE_3(B, G, R, 16, 16, 16),
+    FMT_ONE_3(R, G, B, 16, 16, 16),
+
+    FMT_ONE_4(X, R, G, B, 16, 16, 16, 16),
+    FMT_ONE_4(X, B, G, R, 16, 16, 16, 16),
+    FMT_ONE_4(A, R, G, B, 16, 16, 16, 16),
+    FMT_ONE_4(A, B, G, R, 16, 16, 16, 16),
+
     FMT_NV(NV12, U, V, 8, 2, 2),
     FMT_NV(NV21, V, U, 8, 2, 2),
     FMT_NV(NV16, U, V, 8, 2, 1),
@@ -218,7 +298,16 @@ drmu_fmt_info_t format_info[] = {
 
     FMT_TRI(S010, Y, U, V, 10, 2, 2),
     FMT_TRI(S012, Y, U, V, 12, 2, 2),
-    FMT_TRI(S016, Y, U, V, 12, 2, 2),
+    FMT_TRI(S016, Y, U, V, 16, 2, 2),
+    FMT_TRI(S210, Y, U, V, 10, 2, 1),
+    FMT_TRI(S212, Y, U, V, 12, 2, 1),
+    FMT_TRI(S216, Y, U, V, 16, 2, 1),
+    FMT_TRI(S410, Y, U, V, 10, 1, 1),
+    FMT_TRI(S412, Y, U, V, 12, 1, 1),
+    FMT_TRI(S416, Y, U, V, 16, 1, 1),
+
+    FMT_TRI_HI(Q410, Y, U, V, 10, 1, 1),
+    FMT_TRI_HI(Q401, Y, V, U, 10, 1, 1),
 
     FMT_ONE_4_NAMED(AYUV, A, Y, U, V, 8, 8, 8, 8),
     FMT_ONE_4(X, Y, U, V, 8, 8, 8, 8),
@@ -230,6 +319,10 @@ drmu_fmt_info_t format_info[] = {
     FMT_ONE_422(Y, V, Y, U, 8),
     FMT_ONE_422(V, Y, U, Y, 8),
     FMT_ONE_422(U, Y, V, Y, 8),
+
+    FMT_ONE_422_NAMED(Y210, Y, U, Y, V, 10),
+    FMT_ONE_422_NAMED(Y212, Y, U, Y, V, 12),
+    FMT_ONE_422_NAMED(Y216, Y, U, Y, V, 16),
 
     { .fourcc = DRM_FORMAT_P030,\
       .bpp = 32,\
@@ -383,6 +476,18 @@ drmu_fmt_info_find_name(const char * const name)
     return NULL;
 }
 
+bool
+drmu_fmt_info_plane_is_similar(const drmu_fmt_info_t * const fmt_a, const unsigned int plane_a,
+                               const drmu_fmt_info_t * const fmt_b, const unsigned int plane_b)
+{
+    if (fmt_a == NULL || fmt_b == NULL ||
+        fmt_a->plane_count <= plane_a || fmt_b->plane_count <= plane_b)
+        return false;
+
+    // Assume that a simple group size test suffices
+    return fmt_a->planes[plane_a].bpg == fmt_b->planes[plane_b].bpg;
+}
+
 unsigned int
 drmu_fmt_info_bit_depth(const drmu_fmt_info_t * const fmt_info)
 {
@@ -408,12 +513,18 @@ bool drmu_fmt_info_is_yuv(const drmu_fmt_info_t * const fmt_info)
 {
     return fmt_info != NULL && fmt_info->is_yuv;
 }
+// wdiv & hdiv are used as divisors so return 1 (never 0) if the format is
+// unknown or the plane doesn't exist
 unsigned int drmu_fmt_info_wdiv(const drmu_fmt_info_t * const fmt_info, const unsigned int plane_n)
 {
+    if (fmt_info == NULL || plane_n >= fmt_info->plane_count)
+        return 1;
     return fmt_info->planes[plane_n].xdiv * fmt_info->planes[0].bpg / fmt_info->planes[plane_n].bpg;
 }
 unsigned int drmu_fmt_info_hdiv(const drmu_fmt_info_t * const fmt_info, const unsigned int plane_n)
 {
+    if (fmt_info == NULL || plane_n >= fmt_info->plane_count)
+        return 1;
     return fmt_info->planes[plane_n].ydiv;
 }
 drmu_chroma_siting_t drmu_fmt_info_chroma_siting(const drmu_fmt_info_t * const fmt_info)
