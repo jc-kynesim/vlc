@@ -3735,6 +3735,8 @@ AC_ARG_ENABLE([wayland],
   AS_HELP_STRING([--enable-wayland], [Wayland support (default auto)]))
 
 have_wayland="no"
+have_wayland_color_representation="no"
+have_wayland_color_management="no"
 AS_IF([test "${enable_wayland}" != "no"], [
   wl_err=""
 
@@ -3759,6 +3761,20 @@ AS_IF([test "${enable_wayland}" != "no"], [
   dnl wayland-protocols
   PKG_CHECK_MODULES([WAYLAND_PROTOCOLS], [wayland-protocols >= 1.33], [
     WAYLAND_PROTOCOLS="$(${PKG_CONFIG} wayland-protocols --variable pkgdatadir)"
+    AC_MSG_CHECKING([for Wayland protocols color representation])
+    PKG_CHECK_EXISTS([wayland-protocols >= 1.44], [
+      AC_MSG_RESULT([yes])
+      have_wayland_color_representation="yes"
+    ], [
+      AC_MSG_RESULT([no])
+    ])
+    AC_MSG_CHECKING([for Wayland protocols color management])
+    PKG_CHECK_EXISTS([wayland-protocols >= 1.41], [
+      AC_MSG_RESULT([yes])
+      have_wayland_color_management="yes"
+    ], [
+      AC_MSG_RESULT([no])
+    ])
   ], [
     wl_err="$wl_err ${WAYLAND_PROTOCOLS_PKG_ERRORS}."
   ])
@@ -3781,6 +3797,8 @@ AS_IF([test "${enable_wayland}" != "no"], [
   ])
 ])
 AM_CONDITIONAL([HAVE_WAYLAND], [test "${have_wayland}" = "yes"])
+AM_CONDITIONAL([HAVE_WAYLAND_COLOR_REPRESENTATION], [test "${have_wayland_color_representation}" = "yes"])
+AM_CONDITIONAL([HAVE_WAYLAND_COLOR_MANAGEMENT], [test "${have_wayland_color_management}" = "yes"])
 AC_SUBST([WAYLAND_PROTOCOLS])
 AC_SUBST([WAYLAND_SCANNER])
 AM_CONDITIONAL([HAVE_XKBCOMMON], [test "${have_xkbcommon}" = "yes"])

@@ -23,6 +23,15 @@
 #ifdef HAVE_CONFIG_H
 # include <config.h>
 #endif
+#ifndef HAVE_WAYLAND_SINGLE_PIXEL_BUFFER
+#define HAVE_WAYLAND_SINGLE_PIXEL_BUFFER 0
+#endif
+#ifndef HAVE_WAYLAND_COLOR_REPRESENTATION
+#define HAVE_WAYLAND_COLOR_REPRESENTATION 0
+#endif
+#ifndef HAVE_WAYLAND_COLOR_MANAGEMENT
+#define HAVE_WAYLAND_COLOR_MANAGEMENT 0
+#endif
 
 #include <assert.h>
 #include <stdatomic.h>
@@ -41,9 +50,18 @@
 #include <linux/udmabuf.h>
 
 #include <wayland-client.h>
+#if HAVE_WAYLAND_SINGLE_PIXEL_BUFFER
 #include "single-pixel-buffer-v1-client-protocol.h"
+#endif
+#if HAVE_WAYLAND_COLOR_REPRESENTATION
+#include "color-representation-v1-client-protocol.h"
+#endif
+#if HAVE_WAYLAND_COLOR_MANAGEMENT
+#include "color-management-v1-client-protocol.h"
+#endif
 #include "viewporter-client-protocol.h"
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
+#include "presentation-time-client-protocol.h"
 
 #include <vlc_common.h>
 #include <vlc_plugin.h>
@@ -60,10 +78,15 @@
 #include "picpool.h"
 #include "rgba_premul.h"
 #include "../drmu/drmu_log.h"
+#include "../drmu/drmu_fmts.h"
 #include "../drmu/drmu_vlc_fmts.h"
 #include "../drmu/pollqueue.h"
 #include "../../codec/avcodec/drm_pic.h"
 #include <libavutil/hwcontext_drm.h>
+
+#ifndef MIN
+#define MIN(a,b) ((a)<(b)?(a):(b))
+#endif
 
 #define TRACE_ALL 1
 #define CHECK_VDRE_COUNTS 0
@@ -82,6 +105,11 @@
 #define WL_DMABUF_CHEQUERBOARD_NAME "wl-dmabuf-chequerboard"
 #define WL_DMABUF_CHEQUERBOARD_TEXT N_("Chequerboard background")
 #define WL_DMABUF_CHEQUERBOARD_LONGTEXT N_("Fill unused window area with chequerboard rather than black")
+
+#define WL_DMABUF_COLOR_MANAGEMENT_NAME "wl-dmabuf-color-management"
+#define WL_DMABUF_COLOR_MANAGEMENT_TEXT N_("Use Wayland colour management")
+#define WL_DMABUF_COLOR_MANAGEMENT_LONGTEXT N_("If the compositor supports wp_color_manager_v1 then tell it the "\
+    "transfer function, primaries and HDR metadata of the video so it can display HDR correctly")
 
 #define WL_DMABUF_STATS_NAME "wl-dmabuf-stats"
 #define WL_DMABUF_STATS_TEXT N_("Display some display stats")
@@ -112,6 +140,11 @@ typedef struct eq_env_ss {
     struct wl_display *wrapped_display;
 } eq_env_t;
 
+typedef struct shared_count_s
+{
+    atomic_int n;
+} shared_count_t;
+
 typedef struct video_dmabuf_release_env_ss
 {
     void (* dma_rel_fn)(void *);
@@ -120,10 +153,13 @@ typedef struct video_dmabuf_release_env_ss
     unsigned int rel_count;
     unsigned int pt_count;
     struct polltask * pt[AV_DRM_MAX_PLANES];
+    shared_count_t * in_flight;
 #if CHECK_VDRE_COUNTS
     atomic_int * vdre_check;
 #endif
 } video_dmabuf_release_env_t;
+
+typedef struct cm_desc_s cm_desc_t;
 
 typedef struct subpic_ent_s {
     struct wl_buffer * wb;
@@ -136,6 +172,17 @@ typedef struct subpic_ent_s {
     vout_display_place_t dst_rect;
     vout_display_place_t orig_rect;
 
+#if HAVE_WAYLAND_COLOR_REPRESENTATION
+    // 0 invalid for all of these
+    enum wp_color_representation_surface_v1_chroma_location chroma_loc;
+    enum wp_color_representation_surface_v1_coefficients coefficients;
+    enum wp_color_representation_surface_v1_range range;
+    enum wp_color_representation_surface_v1_alpha_mode alpha_mode;
+#endif
+#if HAVE_WAYLAND_COLOR_MANAGEMENT
+    cm_desc_t * cm_desc;  // Image description wanted for this pic (NULL = none)
+#endif
+
     atomic_int ready;
 
     struct polltask * pt;
@@ -147,6 +194,14 @@ typedef struct subplane_s {
     struct wl_surface * surface;
     struct wl_subsurface * subsurface;
     struct wp_viewport * viewport;
+#if HAVE_WAYLAND_COLOR_REPRESENTATION
+    struct wp_color_representation_surface_v1 * color_rep;
+#endif
+#if HAVE_WAYLAND_COLOR_MANAGEMENT
+    struct wp_color_management_surface_v1 * cm_surface;
+    cm_desc_t * cm_applied;  // Last desc dealt with (may have failed)
+    bool cm_set;             // An image description is currently set
+#endif
 
     bool buffer_attached;
     bool commit_req;
@@ -156,9 +211,33 @@ typedef struct subplane_s {
     vout_display_place_t src_rect;
     vout_display_place_t dst_rect;
 
+#if HAVE_WAYLAND_COLOR_REPRESENTATION
+    // 0 invalid for all of these
+    enum wp_color_representation_surface_v1_chroma_location chroma_loc;
+    enum wp_color_representation_surface_v1_coefficients coefficients;
+    enum wp_color_representation_surface_v1_range range;
+    enum wp_color_representation_surface_v1_alpha_mode alpha_mode;
+#endif
+
     subpic_ent_t * spe_cur;
     subpic_ent_t * spe_next;
+    shared_count_t * in_flight;
 } subplane_t;
+
+typedef struct pres_stats_env_ss {
+    int ref_count;  // Protected by lock so not atomic
+    vlc_mutex_t lock;
+    vlc_cond_t cond;
+    eq_env_t * eq;
+
+    unsigned int w_display;
+    unsigned int w_discard;
+} pres_stats_env_t;
+
+typedef struct pres_cb_env_ss {
+    pres_stats_env_t * pse;
+    uint64_t pts;
+} pres_cb_env_t;
 
 typedef struct w_bound_ss
 {
@@ -167,8 +246,23 @@ typedef struct w_bound_ss
     struct wl_compositor *compositor;
     struct wl_subcompositor *subcompositor;
     struct wl_shm *shm;
+    struct wp_presentation *presentation;
+#if HAVE_WAYLAND_SINGLE_PIXEL_BUFFER
     struct wp_single_pixel_buffer_manager_v1 *single_pixel_buffer_manager_v1;
+#endif
+#if HAVE_WAYLAND_COLOR_REPRESENTATION
+    struct wp_color_representation_manager_v1 *color_representation_manager_v1;
+#endif
+#if HAVE_WAYLAND_COLOR_MANAGEMENT
+    struct wp_color_manager_v1 *color_manager_v1;
+#endif
 } w_bound_t;
+
+struct coeff_and_range
+{
+    unsigned int coeff;
+    bool full_range;
+};
 
 #define PLANE_BKG 0
 #define PLANE_VID 1
@@ -190,8 +284,10 @@ struct vout_display_sys_s
     bool use_shm;
     bool chequerboard;
     bool want_stats;
+    bool use_color_management;
     bool bkg_null;  // Bkg is known null - expect a lack of display (debug)
 
+    bool bkg_setup;
     struct wp_viewport * bkg_viewport;
     // Current size of background viewport if we have one
     // If not created yet then the size that the viewport should be created
@@ -226,11 +322,36 @@ struct vout_display_sys_s
     fmt_list_t dmabuf_fmts;
     fmt_list_t shm_fmts;
 
+#if HAVE_WAYLAND_COLOR_REPRESENTATION
+    bool has_straight_alpha;
+    struct {
+        enum wp_color_representation_surface_v1_coefficients coefficients;
+        unsigned int ranges; // b0 = full, b1 = restricted
+    }  primary_map[COLOR_PRIMARIES_MAX + 1];
+#endif
+
+#if HAVE_WAYLAND_COLOR_MANAGEMENT
+    struct {
+        unsigned int version;
+        // Bitmasks of supported enum values (1 << value)
+        uint32_t intents;
+        uint32_t features;
+        uint32_t tfs;
+        uint32_t primaries;
+        cm_desc_t * cur;        // Most recently created description
+        bool untagged_logged;
+    } cm;
+#endif
+
+    unsigned int presentation_clock_id;
+    pres_stats_env_t * pse;
     struct display_stats_s {
         unsigned int frame_n;
         unsigned int frame_frame;
         unsigned int frame_display;
         unsigned int frame_discard;
+        unsigned int w_display;
+        unsigned int w_discard;
         vlc_tick_t time_frame0;
         vlc_tick_t time_frameN;
     } stats;
@@ -240,14 +361,50 @@ struct vout_display_sys_s
 static struct wl_surface * bkg_surface_get_lock(vout_display_t * const vd, vout_display_sys_t * const sys);
 static void bkg_surface_unlock(vout_display_t * const vd, vout_display_sys_t * const sys);
 
+static shared_count_t *
+shared_count_new()
+{
+    shared_count_t * const sc = malloc(sizeof(*sc));
+
+    if (sc == NULL)
+        return NULL;
+    atomic_init(&sc->n, 0);
+    return sc;
+}
+
+static int
+shared_count_ref(shared_count_t * const sc)
+{
+    return atomic_fetch_add(&sc->n, 1) + 1;
+}
+
+static void
+shared_count_unref(shared_count_t ** const ppsc)
+{
+    shared_count_t * const sc = *ppsc;
+    if (sc == NULL)
+        return;
+    *ppsc = NULL;
+    if (atomic_fetch_sub(&sc->n, 1) != 0)
+        return;
+    free(sc);
+}
+
+static int
+shared_count_val(const shared_count_t * const sc)
+{
+    return atomic_load(&sc->n);
+}
+
 static void
 msg_stats(vout_display_t * const vd, const struct display_stats_s * const s)
 {
     unsigned int tframes = (s->frame_n + s->frame_discard);
     unsigned int frx1000 = tframes < 2 ? 0 :
             (unsigned int)((uint64_t)(tframes - 1) * 1000000000ULL / (s->time_frameN - s->time_frame0));
-    msg_Info(vd, "Frames: Total: %d, Discarded %d, Display %d FpS(total):%d.%03d",
+    msg_Info(vd, "Frames: Total: %d, Discarded %d, Display %d: Presented %d, Dropped %d, FpS(total):%d.%03d",
              tframes, s->frame_discard, s->frame_display,
+             s->w_display, s->w_discard,
              frx1000 / 1000, frx1000 % 1000);
 }
 
@@ -315,6 +472,17 @@ viewport_destroy(struct wp_viewport ** const ppviewport)
     wp_viewport_destroy(*ppviewport);
     *ppviewport = NULL;
 }
+
+#if HAVE_WAYLAND_COLOR_REPRESENTATION
+static void
+color_representation_destroy(struct wp_color_representation_surface_v1 ** const ppcolor_rep)
+{
+    if (*ppcolor_rep == NULL)
+        return;
+    wp_color_representation_surface_v1_destroy(*ppcolor_rep);
+    *ppcolor_rep = NULL;
+}
+#endif
 
 static inline int
 scale_dst(const vout_display_sys_t * const sys, int x)
@@ -562,12 +730,13 @@ eq_wrapper(eq_env_t * const eq)
     return eq->wrapped_display;
 }
 
-static void
+static eq_env_t *
 eq_ref(eq_env_t * const eq)
 {
     const int n = atomic_fetch_add(&eq->eq_count, 1);
     (void)n;
 //    fprintf(stderr, "Ref: count=%d\n", n + 1);
+    return eq;
 }
 
 // Actually delete the Q - do in a pollqueue CB as that is safe
@@ -585,6 +754,14 @@ eq_delete_cb(void * v, short revents)
 
     free(eq);
 }
+
+static int
+eq_callback_once(eq_env_t * const eq,
+                 void (*const fn)(void *v, short revents), void *const v)
+{
+    return pollqueue_callback_once(eq->pq, fn, v);
+}
+
 
 static void
 eq_unref(eq_env_t ** const ppeq)
@@ -605,7 +782,7 @@ eq_unref(eq_env_t ** const ppeq)
         wl_display_flush(eq->display);
         // Avoid destroying the Q whilst we might be  in one of its wayland
         // callbacks (e.g. buffer destroy)
-        pollqueue_callback_once(eq->pq, eq_delete_cb, eq);
+        eq_callback_once(eq, eq_delete_cb, eq);
     }
 }
 
@@ -731,11 +908,525 @@ eventq_sync(eq_env_t * const eq)
 
     sem_init(&eqs.sem, 0, 0);
     // Bounce execution to pollqueue to avoid race setting up listener
-    pollqueue_callback_once(eq->pq, eq_sync_pq_cb, &eqs);
+    eq_callback_once(eq, eq_sync_pq_cb, &eqs);
     while ((rv = sem_wait(&eqs.sem)) == -1 && errno == EINTR)
         /* Loop */;
     sem_destroy(&eqs.sem);
     return rv;
+}
+
+// ----------------------------------------------------------------------------
+//
+// Colour management (HDR) image descriptions
+//
+// Image descriptions are created asynchronously - the compositor sends
+// ready or failed some time after creation. They are created & destroyed
+// in the event thread so the listener cannot race either; the vout thread
+// only looks at the atomic state.
+
+#if HAVE_WAYLAND_COLOR_MANAGEMENT
+
+#define CM_DESC_PENDING 0
+#define CM_DESC_READY   1
+#define CM_DESC_FAILED  (-1)
+
+// Everything used to build an image description. Compared with memcmp so
+// must be zeroed before filling
+typedef struct cm_params_s {
+    uint32_t tf;
+    uint32_t primaries;
+    bool has_mdp;
+    bool has_mdl;
+    int32_t mdp[8];         // Mastering display primaries R,G,B,W x,y * 1M
+    uint32_t mdl_min;       // Mastering min luminance cd/m2 * 10000
+    uint32_t mdl_max;       // Mastering max luminance cd/m2
+    uint32_t max_cll;
+    uint32_t max_fall;
+} cm_params_t;
+
+struct cm_desc_s {
+    atomic_int ref_count;
+    atomic_int state;       // CM_DESC_xxx
+    bool warned;
+    eq_env_t * eq;
+    struct wp_color_manager_v1 * manager;
+    struct wp_image_description_v1 * desc;
+    cm_params_t params;
+    sem_t sem;
+};
+
+static cm_desc_t *
+cm_desc_ref(cm_desc_t * const cmd)
+{
+    if (cmd != NULL)
+        atomic_fetch_add(&cmd->ref_count, 1);
+    return cmd;
+}
+
+static void
+cm_desc_delete_cb(void * v, short revents)
+{
+    cm_desc_t * const cmd = v;
+    VLC_UNUSED(revents);
+
+    if (cmd->desc != NULL)
+        wp_image_description_v1_destroy(cmd->desc);
+    eq_unref(&cmd->eq);
+    sem_destroy(&cmd->sem);
+    free(cmd);
+}
+
+static void
+cm_desc_unref(cm_desc_t ** const ppcmd)
+{
+    cm_desc_t * const cmd = *ppcmd;
+
+    if (cmd == NULL)
+        return;
+    *ppcmd = NULL;
+
+    if (atomic_fetch_sub(&cmd->ref_count, 1) != 0)
+        return;
+    // Destroy in the event thread so we cannot race a listener callback
+    eq_callback_once(cmd->eq, cm_desc_delete_cb, cmd);
+}
+
+static void
+cm_desc_create_done(cm_desc_t ** const ppcmd, const int state)
+{
+    atomic_store(&(*ppcmd)->state, state);
+    sem_post(&(*ppcmd)->sem);
+    cm_desc_unref(ppcmd);
+}
+
+static void
+image_desc_failed_cb(void *data, struct wp_image_description_v1 *desc,
+                     uint32_t cause, const char *msg)
+{
+    cm_desc_t * cmd = data;
+    VLC_UNUSED(desc);
+    VLC_UNUSED(cause);
+    VLC_UNUSED(msg);
+    cm_desc_create_done(&cmd, CM_DESC_FAILED);
+}
+
+static void
+image_desc_ready_cb(void *data, struct wp_image_description_v1 *desc,
+                    uint32_t identity)
+{
+    cm_desc_t * cmd = data;
+    VLC_UNUSED(desc);
+    VLC_UNUSED(identity);
+    cm_desc_create_done(&cmd, CM_DESC_READY);
+}
+
+#ifdef WP_IMAGE_DESCRIPTION_V1_READY2_SINCE_VERSION
+static void
+image_desc_ready2_cb(void *data, struct wp_image_description_v1 *desc,
+                     uint32_t identity_hi, uint32_t identity_lo)
+{
+    cm_desc_t * cmd = data;
+    VLC_UNUSED(desc);
+    VLC_UNUSED(identity_hi);
+    VLC_UNUSED(identity_lo);
+    cm_desc_create_done(&cmd, CM_DESC_READY);
+}
+#endif
+
+static const struct wp_image_description_v1_listener image_desc_listener = {
+    .failed = image_desc_failed_cb,
+    .ready = image_desc_ready_cb,
+#ifdef WP_IMAGE_DESCRIPTION_V1_READY2_SINCE_VERSION
+    .ready2 = image_desc_ready2_cb,
+#endif
+};
+
+// Runs in the event thread
+static void
+cm_desc_create_cb(void * v, short revents)
+{
+    cm_desc_t * cmd = v;
+    const cm_params_t * const p = &cmd->params;
+    struct wp_image_description_creator_params_v1 * creator;
+    VLC_UNUSED(revents);
+
+    if ((creator = wp_color_manager_v1_create_parametric_creator(cmd->manager)) == NULL)
+        goto failed;
+
+    wp_image_description_creator_params_v1_set_tf_named(creator, p->tf);
+    wp_image_description_creator_params_v1_set_primaries_named(creator, p->primaries);
+    if (p->has_mdp)
+        wp_image_description_creator_params_v1_set_mastering_display_primaries(creator,
+                p->mdp[0], p->mdp[1], p->mdp[2], p->mdp[3],
+                p->mdp[4], p->mdp[5], p->mdp[6], p->mdp[7]);
+    if (p->has_mdl)
+        wp_image_description_creator_params_v1_set_mastering_luminance(creator, p->mdl_min, p->mdl_max);
+    if (p->max_cll != 0)
+        wp_image_description_creator_params_v1_set_max_cll(creator, p->max_cll);
+    if (p->max_fall != 0)
+        wp_image_description_creator_params_v1_set_max_fall(creator, p->max_fall);
+
+    // Destroys creator
+    if ((cmd->desc = wp_image_description_creator_params_v1_create(creator)) == NULL)
+        goto failed;
+
+    wp_image_description_v1_add_listener(cmd->desc, &image_desc_listener, cmd);
+    return;
+
+failed:
+    cm_desc_create_done(&cmd, CM_DESC_FAILED);
+}
+
+#define CM_BIT(x) (((x) < 32) ? (1U << (x)) : 0)
+
+// Fill params from fmt
+// Returns false if we can't (or shouldn't) describe this format
+static bool
+cm_params_from_fmt(const vout_display_sys_t * const sys, const video_format_t * const fmt,
+                   cm_params_t * const p)
+{
+    static const uint32_t primaries_map[COLOR_PRIMARIES_MAX + 1] = {
+        [COLOR_PRIMARIES_BT601_525] = WP_COLOR_MANAGER_V1_PRIMARIES_NTSC,
+        [COLOR_PRIMARIES_BT601_625] = WP_COLOR_MANAGER_V1_PRIMARIES_PAL,
+        [COLOR_PRIMARIES_BT709]     = WP_COLOR_MANAGER_V1_PRIMARIES_SRGB,
+        [COLOR_PRIMARIES_BT2020]    = WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
+        [COLOR_PRIMARIES_DCI_P3]    = WP_COLOR_MANAGER_V1_PRIMARIES_DCI_P3,
+        [COLOR_PRIMARIES_FCC1953]   = WP_COLOR_MANAGER_V1_PRIMARIES_PAL_M,
+    };
+    static const uint32_t tf_map[TRANSFER_FUNC_MAX + 1] = {
+        [TRANSFER_FUNC_LINEAR]       = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR,
+        [TRANSFER_FUNC_SRGB]         = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22,
+        [TRANSFER_FUNC_BT470_BG]     = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA28,
+        [TRANSFER_FUNC_BT470_M]      = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22,
+        // BT.709 OETF content is displayed with a BT.1886 EOTF
+        [TRANSFER_FUNC_BT709]        = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886,
+        [TRANSFER_FUNC_SMPTE_ST2084] = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ,
+        [TRANSFER_FUNC_SMPTE_240]    = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST240,
+        [TRANSFER_FUNC_HLG]          = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG,
+    };
+
+    memset(p, 0, sizeof(*p));
+
+    // If we don't know then don't claim anything - leave it to the compositor
+    if ((unsigned int)fmt->primaries >= ARRAY_SIZE(primaries_map) ||
+        (unsigned int)fmt->transfer >= ARRAY_SIZE(tf_map) ||
+        (p->primaries = primaries_map[fmt->primaries]) == 0 ||
+        (p->tf = tf_map[fmt->transfer]) == 0)
+        return false;
+
+    if ((sys->cm.features & CM_BIT(WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC)) == 0 ||
+        (sys->cm.intents & CM_BIT(WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL)) == 0 ||
+        (sys->cm.primaries & CM_BIT(p->primaries)) == 0 ||
+        (sys->cm.tfs & CM_BIT(p->tf)) == 0)
+        return false;
+
+    if ((sys->cm.features & CM_BIT(WP_COLOR_MANAGER_V1_FEATURE_SET_MASTERING_DISPLAY_PRIMARIES)) != 0)
+    {
+        // VLC mastering primaries are G,B,R x,y in units of 1/50000
+        const uint16_t * const mp = fmt->mastering.primaries;
+        const uint16_t * const wp = fmt->mastering.white_point;
+
+        if (mp[0] && mp[1] && mp[2] && mp[3] && mp[4] && mp[5] && wp[0] && wp[1])
+        {
+            p->has_mdp = true;
+            p->mdp[0] = mp[4] * 20;  // R
+            p->mdp[1] = mp[5] * 20;
+            p->mdp[2] = mp[0] * 20;  // G
+            p->mdp[3] = mp[1] * 20;
+            p->mdp[4] = mp[2] * 20;  // B
+            p->mdp[5] = mp[3] * 20;
+            p->mdp[6] = wp[0] * 20;  // W
+            p->mdp[7] = wp[1] * 20;
+        }
+
+        // VLC luminances are in units of 1/10000 cd/m2
+        // Protocol error if max <= min
+        if (fmt->mastering.max_luminance / 10000 * 10000 > fmt->mastering.min_luminance)
+        {
+            p->has_mdl = true;
+            p->mdl_min = fmt->mastering.min_luminance;
+            p->mdl_max = fmt->mastering.max_luminance / 10000;
+        }
+    }
+
+    p->max_cll = fmt->lighting.MaxCLL;
+    p->max_fall = fmt->lighting.MaxFALL;
+    // Protocol error if max_fall > max_cll
+    if (p->max_cll != 0 && p->max_fall > p->max_cll)
+        p->max_fall = 0;
+    // V1 also requires min L < cll/fall <= max L of the mastering luminance
+    // range. If we haven't set that then the range is a default that we
+    // don't know so don't risk a (fatal) protocol error
+    if (sys->cm.version < 2)
+    {
+        if (!p->has_mdl)
+        {
+            p->max_cll = 0;
+            p->max_fall = 0;
+        }
+        else
+        {
+            if ((uint64_t)p->max_cll * 10000 <= p->mdl_min || p->max_cll > p->mdl_max)
+                p->max_cll = 0;
+            if ((uint64_t)p->max_fall * 10000 <= p->mdl_min || p->max_fall > p->mdl_max)
+                p->max_fall = 0;
+        }
+    }
+
+    return true;
+}
+
+static struct wp_image_description_v1 *
+cm_desc_desc(cm_desc_t * const cmd)
+{
+    int state;
+
+    if (cmd == NULL)
+        return NULL;
+
+    state = atomic_load(&cmd->state);
+    if (state == CM_DESC_PENDING) {
+        int rv;
+        while ((rv = sem_wait(&cmd->sem)) == -1 && errno == EINTR)
+            /* Loop */;
+        state = atomic_load(&cmd->state);
+    }
+    return state != CM_DESC_READY ? NULL : cmd->desc;
+}
+
+static cm_desc_t *
+cm_desc_new(vout_display_sys_t * const sys, const cm_params_t * const params)
+{
+    cm_desc_t * const cmd = calloc(1, sizeof(*cmd));
+
+    if (cmd == NULL)
+        return NULL;
+
+    atomic_init(&cmd->ref_count, 0);
+    atomic_init(&cmd->state, CM_DESC_PENDING);
+    cmd->eq = eq_ref(sys->eq);
+    cmd->manager = sys->bound.color_manager_v1;
+    cmd->params = *params;
+    sem_init(&cmd->sem, 0, 0);
+    return cmd;
+}
+
+// Get (ref'd) image description for fmt, creating a new one if it differs
+// from the last one. Vout thread only.
+static cm_desc_t *
+cm_desc_get(vout_display_t * const vd, vout_display_sys_t * const sys, const video_format_t * const fmt)
+{
+    cm_params_t params;
+    cm_desc_t * cmd;
+
+    if (sys->bound.color_manager_v1 == NULL)
+        return NULL;
+
+    if (!cm_params_from_fmt(sys, fmt, &params))
+    {
+        if (!sys->cm.untagged_logged)
+            msg_Dbg(vd, "No image description for primaries %d, transfer %d", fmt->primaries, fmt->transfer);
+        sys->cm.untagged_logged = true;
+        goto none;
+    }
+    sys->cm.untagged_logged = false;
+
+    if (sys->cm.cur != NULL && memcmp(&params, &sys->cm.cur->params, sizeof(params)) == 0)
+        return cm_desc_ref(sys->cm.cur);
+
+    msg_Dbg(vd, "New image description: tf %u, primaries %u, mastering %s%s, cll %u, fall %u",
+            params.tf, params.primaries,
+            params.has_mdp ? "primaries " : "", params.has_mdl ? "luminance" : "",
+            params.max_cll, params.max_fall);
+
+    if ((cmd = cm_desc_new(sys, &params)) == NULL)
+        goto fail;
+
+    cm_desc_unref(&sys->cm.cur);
+    sys->cm.cur = cm_desc_ref(cmd);
+
+    if (eq_callback_once(sys->eq, cm_desc_create_cb, cmd) != 0)
+        goto fail;
+
+    return cm_desc_ref(sys->cm.cur);
+
+fail:
+    cm_desc_unref(&cmd);
+none:
+    cm_desc_unref(&sys->cm.cur);
+    return NULL;
+}
+
+// Set (or unset) the image description on the plane if it has changed
+// Vout thread only
+static void
+plane_set_image_desc(vout_display_t * const vd, subplane_t * const plane, cm_desc_t * const cmd)
+{
+    struct wp_image_description_v1 * desc;
+
+    if (plane->cm_surface == NULL || cmd == plane->cm_applied)
+        return;
+
+    desc = cm_desc_desc(cmd);
+
+    if (desc != NULL)
+    {
+        wp_color_management_surface_v1_set_image_description(plane->cm_surface, desc,
+                                                             WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
+        plane->cm_set = true;
+    }
+    else
+    {
+        if (cmd != NULL && !cmd->warned)
+        {
+            msg_Warn(vd, "Compositor rejected image description");
+            cmd->warned = true;
+        }
+        if (plane->cm_set)
+        {
+            wp_color_management_surface_v1_unset_image_description(plane->cm_surface);
+            plane->cm_set = false;
+        }
+    }
+
+    cm_desc_unref(&plane->cm_applied);
+    plane->cm_applied = cm_desc_ref(cmd);
+    plane->commit_req = true;
+}
+
+static void
+color_manager_supported_intent(void *data, struct wp_color_manager_v1 *mgr, uint32_t render_intent)
+{
+    vout_display_t * const vd = data;
+    vout_display_sys_t * const sys = vd->sys;
+    VLC_UNUSED(mgr);
+    sys->cm.intents |= CM_BIT(render_intent);
+}
+
+static void
+color_manager_supported_feature(void *data, struct wp_color_manager_v1 *mgr, uint32_t feature)
+{
+    vout_display_t * const vd = data;
+    vout_display_sys_t * const sys = vd->sys;
+    VLC_UNUSED(mgr);
+    sys->cm.features |= CM_BIT(feature);
+}
+
+static void
+color_manager_supported_tf_named(void *data, struct wp_color_manager_v1 *mgr, uint32_t tf)
+{
+    vout_display_t * const vd = data;
+    vout_display_sys_t * const sys = vd->sys;
+    VLC_UNUSED(mgr);
+    sys->cm.tfs |= CM_BIT(tf);
+}
+
+static void
+color_manager_supported_primaries_named(void *data, struct wp_color_manager_v1 *mgr, uint32_t primaries)
+{
+    vout_display_t * const vd = data;
+    vout_display_sys_t * const sys = vd->sys;
+    VLC_UNUSED(mgr);
+    sys->cm.primaries |= CM_BIT(primaries);
+}
+
+static void
+color_manager_done(void *data, struct wp_color_manager_v1 *mgr)
+{
+    vout_display_t * const vd = data;
+    vout_display_sys_t * const sys = vd->sys;
+    VLC_UNUSED(mgr);
+    msg_Dbg(vd, "Colour manager v%u: intents %#x, features %#x, tfs %#x, primaries %#x",
+            sys->cm.version, sys->cm.intents, sys->cm.features,
+            sys->cm.tfs, sys->cm.primaries);
+}
+
+static const struct wp_color_manager_v1_listener color_manager_v1_listener = {
+    .supported_intent = color_manager_supported_intent,
+    .supported_feature = color_manager_supported_feature,
+    .supported_tf_named = color_manager_supported_tf_named,
+    .supported_primaries_named = color_manager_supported_primaries_named,
+    .done = color_manager_done,
+};
+
+#endif
+
+// ----------------------------------------------------------------------------
+
+static void
+pres_stats_free(pres_stats_env_t * const pse)
+{
+    eq_unref(&pse->eq);
+    free(pse);
+}
+
+static void
+pres_stats_unref(pres_stats_env_t ** const pppse)
+{
+    pres_stats_env_t * const pse = *pppse;
+    int n;
+    if (pse == NULL)
+        return;
+    *pppse = NULL;
+
+    vlc_mutex_lock(&pse->lock);
+    n = --pse->ref_count;
+    if (n == 0)
+        vlc_cond_broadcast(&pse->cond);
+    vlc_mutex_unlock(&pse->lock);
+
+    if (n >= 0)
+        return;
+
+    pres_stats_free(pse);
+}
+
+static pres_stats_env_t *
+pres_stats_ref(pres_stats_env_t * const pse)
+{
+    if (pse == NULL)
+        return NULL;
+
+    vlc_mutex_lock(&pse->lock);
+    ++pse->ref_count;
+    vlc_mutex_unlock(&pse->lock);
+    return pse;
+}
+
+// Wait for all other refs to pse to go away before freeing and returning
+static int
+pres_stats_finish(pres_stats_env_t ** const pppse, struct display_stats_s * const dstats)
+{
+    pres_stats_env_t * const pse = *pppse;
+    int rv = 0;
+    if (pse == NULL)
+        return 0;
+    *pppse = NULL;
+
+    vlc_mutex_lock(&pse->lock);
+    while (pse->ref_count != 0)
+        vlc_cond_wait(&pse->cond, &pse->lock);
+    vlc_mutex_unlock(&pse->lock);
+
+    if (dstats != NULL)
+    {
+        dstats->w_display += pse->w_display;
+        dstats->w_discard += pse->w_discard;
+    }
+    pres_stats_free(pse);
+    return rv;
+}
+
+static pres_stats_env_t *
+pres_stats_new(eq_env_t * const eq)
+{
+    pres_stats_env_t * const pse = calloc(1, sizeof(*pse));
+    if (pse == NULL)
+        return NULL;
+    vlc_mutex_init(&pse->lock);
+    vlc_cond_init(&pse->cond);
+    pse->eq = eq_ref(eq);
+    return pse;
 }
 
 // ----------------------------------------------------------------------------
@@ -779,6 +1470,7 @@ vdre_free(video_dmabuf_release_env_t * const vdre)
     for (i = 0; i != vdre->pt_count; ++i)
         polltask_delete(vdre->pt + i);
     eq_unref(&vdre->eq);
+    shared_count_unref(&vdre->in_flight);
 #if CHECK_VDRE_COUNTS
     if (vdre->vdre_check != NULL)
         atomic_fetch_sub(vdre->vdre_check, 1);
@@ -840,8 +1532,14 @@ vdre_eq_ref(video_dmabuf_release_env_t * const vdre, eq_env_t * const eq)
 {
     if (vdre == NULL)
         return;
-    vdre->eq = eq;
-    eq_ref(vdre->eq);
+    vdre->eq = eq_ref(eq);
+}
+
+static void
+vdre_in_flight_ref(video_dmabuf_release_env_t * const vdre, shared_count_t * const sc)
+{
+    shared_count_ref(sc);
+    vdre->in_flight = sc;
 }
 
 #if CHECK_VDRE_COUNTS
@@ -1143,6 +1841,7 @@ subpic_ent_attach(subplane_t * const plane, subpic_ent_t * const spe, eq_env_t *
     }
     else
     {
+        vdre_in_flight_ref(spe->vdre, plane->in_flight);
         vdre_eq_ref(spe->vdre, eq);
         wl_buffer_add_listener(spe->wb, &vdre_buffer_listener, spe->vdre);
         wl_surface_attach(surface, spe->wb, 0, 0);
@@ -1195,6 +1894,70 @@ spe_update_rect(subpic_ent_t * const spe,
     spe->orig_rect = *orig;
 }
 
+static void
+spe_set_color_info(const vout_display_sys_t * const sys, subpic_ent_t * const spe, const video_format_t * const fmt)
+{
+#if !HAVE_WAYLAND_COLOR_REPRESENTATION
+    VLC_UNUSED(spe);
+    VLC_UNUSED(fmt);
+#else
+    uint64_t mod = 0;
+    const uint32_t dfmt = drmu_format_vlc_to_drm_prime(fmt, &mod);
+    const drmu_fmt_info_t * const fi = drmu_fmt_info_find_fmt(dfmt);
+    video_color_primaries_t primaries;
+
+    static const enum wp_color_representation_surface_v1_chroma_location location_map[CHROMA_LOCATION_MAX + 1] = {
+        [CHROMA_LOCATION_LEFT] = WP_COLOR_REPRESENTATION_SURFACE_V1_CHROMA_LOCATION_TYPE_1,
+        [CHROMA_LOCATION_CENTER] = WP_COLOR_REPRESENTATION_SURFACE_V1_CHROMA_LOCATION_TYPE_2,
+        [CHROMA_LOCATION_TOP_LEFT] = WP_COLOR_REPRESENTATION_SURFACE_V1_CHROMA_LOCATION_TYPE_0,
+        [CHROMA_LOCATION_TOP_CENTER] = WP_COLOR_REPRESENTATION_SURFACE_V1_CHROMA_LOCATION_TYPE_3,
+        [CHROMA_LOCATION_BOTTOM_LEFT] = WP_COLOR_REPRESENTATION_SURFACE_V1_CHROMA_LOCATION_TYPE_4,
+        [CHROMA_LOCATION_BOTTOM_CENTER] = WP_COLOR_REPRESENTATION_SURFACE_V1_CHROMA_LOCATION_TYPE_5,
+    };
+
+    if (sys->bound.color_representation_manager_v1 == NULL)
+        return;
+
+    if (fi == NULL) {
+        // Unknown - let Wayland deal with it in a default manner
+        spe->coefficients = 0;
+        return;
+    }
+
+    if (drmu_fmt_info_is_yuv(fi)) {
+        primaries = fmt->primaries;
+        if (primaries == COLOR_PRIMARIES_UNDEF) {
+            // Apply guesswork (same as drmu)
+            primaries = (fmt->i_visible_width > 1024 || fmt->i_visible_height > 600) ?
+                COLOR_PRIMARIES_BT709 :
+                COLOR_PRIMARIES_BT601_525;
+        }
+    }
+    else {
+        // All RGB for this purpose is mapped onto _PRIMARIES_UNDEF and we must set
+        // coefficients to LINEAR or we get a protocol error and crash
+        primaries = COLOR_PRIMARIES_UNDEF;
+    }
+
+    spe->coefficients = primaries < 0 || primaries >= ARRAY_SIZE(sys->primary_map) ? 0 :
+        sys->primary_map[primaries].coefficients;
+    spe->range = sys->primary_map[primaries].ranges == 1 ?
+            WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_FULL :
+        sys->primary_map[primaries].ranges == 2 ?
+            WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_LIMITED :
+        fmt->color_range == COLOR_RANGE_FULL ?
+            WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_FULL :
+            WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_LIMITED;
+    // Could have a full conversion between drm & vlc location reps but left &
+    // left-top are the only ones that actually happen here
+    spe->chroma_loc = fmt->chroma_location > 0 && fmt->chroma_location < ARRAY_SIZE(location_map) ?
+            location_map[fmt->chroma_location] :
+        drmu_chroma_siting_eq(drmu_fmt_info_chroma_siting(fi), DRMU_CHROMA_SITING_LEFT) ?
+            WP_COLOR_REPRESENTATION_SURFACE_V1_CHROMA_LOCATION_TYPE_1 :
+            WP_COLOR_REPRESENTATION_SURFACE_V1_CHROMA_LOCATION_TYPE_0;
+#endif
+}
+
 static subpic_ent_t *
 spe_new_pic(vout_display_t * const vd, vout_display_sys_t * const sys,
             picture_t * const pic)
@@ -1219,6 +1982,16 @@ spe_new_pic(vout_display_t * const vd, vout_display_sys_t * const sys,
     return spe;
 }
 
+static void
+spe_free(subpic_ent_t * const spe)
+{
+    polltask_delete(&spe->pt);
+    subpic_ent_flush(spe);
+#if HAVE_WAYLAND_COLOR_MANAGEMENT
+    cm_desc_unref(&spe->cm_desc);
+#endif
+    free(spe);
+}
 
 static subpic_ent_t *
 spe_new(vout_display_t * const vd, vout_display_sys_t * const sys,
@@ -1235,7 +2008,10 @@ spe_new(vout_display_t * const vd, vout_display_sys_t * const sys,
 
     spe_update_rect(spe, &sys->video_spe_prep->orig_rect, spic, sreg);
 
-    spe->pt = polltask_new_timer(sys->speq, spe_convert_cb, spe);
+    if ((spe->pt = polltask_new_timer(sys->speq, spe_convert_cb, spe)) == NULL) {
+        spe_free(spe);
+        return NULL;
+    }
 
     return spe;
 }
@@ -1249,9 +2025,7 @@ spe_delete(subpic_ent_t ** const ppspe)
         return;
     *ppspe = NULL;
 
-    polltask_delete(&spe->pt);
-    subpic_ent_flush(spe);
-    free(spe);
+    spe_free(spe);
 }
 
 static int
@@ -1289,11 +2063,9 @@ commit_do(vout_display_t * const vd, vout_display_sys_t * const sys)
         if (bkg_surface != NULL)
         {
             if (sys->bkg_viewport)
-            {
                 wp_viewport_set_destination(sys->bkg_viewport,
                                             scale_dst(sys, sys->bkg_w), scale_dst(sys, sys->bkg_h));
-                wl_surface_commit(bkg_surface);
-            }
+            wl_surface_commit(bkg_surface);
             bkg_surface_unlock(vd, sys);
             flush_req = true;
         }
@@ -1335,6 +2107,18 @@ clear_all_buffers(vout_display_sys_t * const sys, const bool bkg_valid)
 static void
 plane_destroy(subplane_t * const spl)
 {
+#if HAVE_WAYLAND_COLOR_REPRESENTATION
+    color_representation_destroy(&spl->color_rep);
+#endif
+#if HAVE_WAYLAND_COLOR_MANAGEMENT
+    if (spl->cm_surface != NULL)
+    {
+        wp_color_management_surface_v1_destroy(spl->cm_surface);
+        spl->cm_surface = NULL;
+    }
+    cm_desc_unref(&spl->cm_applied);
+    spl->cm_set = false;
+#endif
     viewport_destroy(&spl->viewport);
     subsurface_destroy(&spl->subsurface);
     surface_destroy(&spl->surface);
@@ -1343,6 +2127,7 @@ plane_destroy(subplane_t * const spl)
     spl->trans = 0;
     memset(&spl->src_rect, 0, sizeof(spl->src_rect));
     memset(&spl->dst_rect, 0, sizeof(spl->dst_rect));
+    shared_count_unref(&spl->in_flight);
 }
 
 static int
@@ -1355,8 +2140,19 @@ plane_create(vout_display_sys_t * const sys, subplane_t * const plane,
     plane->commit_parent = commit_parent;
     if ((plane->surface = wl_compositor_create_surface(video_compositor(sys))) == NULL ||
         (plane->subsurface = wl_subcompositor_get_subsurface(sys->bound.subcompositor, plane->surface, parent)) == NULL ||
-        (plane->viewport = wp_viewporter_get_viewport(sys->bound.viewporter, plane->surface)) == NULL)
+        (plane->viewport = wp_viewporter_get_viewport(sys->bound.viewporter, plane->surface)) == NULL ||
+        (plane->in_flight = shared_count_new()) == NULL)
         return VLC_EGENERIC;
+#if HAVE_WAYLAND_COLOR_REPRESENTATION
+    if (sys->bound.color_representation_manager_v1 != NULL)
+        plane->color_rep = wp_color_representation_manager_v1_get_surface(sys->bound.color_representation_manager_v1, plane->surface);
+#endif
+#if HAVE_WAYLAND_COLOR_MANAGEMENT
+    // Only the video plane gets an image description - subpics stay as the
+    // compositor default (sRGB)
+    if (sys->bound.color_manager_v1 != NULL && plane == sys->planes + PLANE_VID)
+        plane->cm_surface = wp_color_manager_v1_get_surface(sys->bound.color_manager_v1, plane->surface);
+#endif
     wl_subsurface_place_above(plane->subsurface, above);
     if (sync)
         wl_subsurface_set_sync(plane->subsurface);
@@ -1371,10 +2167,13 @@ unmap_all(vout_display_sys_t * const sys, const bool bkg_valid)
 {
     clear_all_buffers(sys, bkg_valid);
 
+    pres_stats_finish(&sys->pse, &sys->stats);
+
     // Free subpic resources
     for (unsigned int i = MAX_SUBPICS + PLANE_SUB - 1; i >= PLANE_VID; --i)
         plane_destroy(sys->planes + i);
 
+    sys->bkg_setup = false;
     viewport_destroy(&sys->bkg_viewport);
 }
 
@@ -1449,7 +2248,7 @@ make_background_and_video(vout_display_t * const vd, vout_display_sys_t * const 
     struct wl_buffer * w_buffer = NULL;
     struct wl_surface * bkg_surface = NULL;
 
-    if (sys->bkg_viewport)
+    if (sys->bkg_setup)
         return VLC_SUCCESS;
 
     if (sys->bound.single_pixel_buffer_manager_v1 && !sys->chequerboard)
@@ -1505,12 +2304,16 @@ make_background_and_video(vout_display_t * const vd, vout_display_sys_t * const 
     if ((bkg_surface = bkg_surface_get_lock(vd, sys)) == NULL)
         goto error;
 
-    sys->bkg_viewport = wp_viewporter_get_viewport(sys->bound.viewporter, bkg_surface);
-    if (sys->bkg_viewport == NULL)
+    // VLC4 has no wl_surface_do_not_viewport flag - always have a viewport
     {
-        msg_Err(vd, "Failed to create background viewport");
-        goto err_unlock;
+        sys->bkg_viewport = wp_viewporter_get_viewport(sys->bound.viewporter, bkg_surface);
+        if (sys->bkg_viewport == NULL)
+        {
+            msg_Err(vd, "Failed to create background viewport");
+            goto err_unlock;
+        }
     }
+    sys->bkg_setup = true;
 
 #if CHECK_VDRE_COUNTS
     vdre_add_check(vdre, &sys->vdre_check_bkg);
@@ -1525,8 +2328,9 @@ make_background_and_video(vout_display_t * const vd, vout_display_sys_t * const 
     vdre = NULL;
     w_buffer = NULL;
 
-    wp_viewport_set_destination(sys->bkg_viewport,
-                                scale_dst(sys, sys->bkg_w), scale_dst(sys, sys->bkg_h));
+    if (sys->bkg_viewport)
+        wp_viewport_set_destination(sys->bkg_viewport,
+                                    scale_dst(sys, sys->bkg_w), scale_dst(sys, sys->bkg_h));
     wl_surface_set_opaque_region(bkg_surface, sys->region_all);
 
     wl_surface_damage(bkg_surface, 0, 0, INT32_MAX, INT32_MAX);
@@ -1758,6 +2562,34 @@ plane_set_rect(vout_display_sys_t * const sys, subplane_t * const plane, const s
         commit_req(sys, plane->commit_parent); // Subsurface pos needs parent commit (video)
     }
 
+#if HAVE_WAYLAND_COLOR_REPRESENTATION
+    if (plane->color_rep != NULL)
+    {
+        if (spe->alpha_mode && spe->alpha_mode != plane->alpha_mode)
+        {
+            wp_color_representation_surface_v1_set_alpha_mode(plane->color_rep, spe->alpha_mode);
+            plane->alpha_mode = spe->alpha_mode;
+            plane->commit_req = true;
+        }
+        if (spe->chroma_loc && spe->chroma_loc != plane->chroma_loc)
+        {
+            wp_color_representation_surface_v1_set_chroma_location(plane->color_rep, spe->chroma_loc);
+            plane->chroma_loc = spe->chroma_loc;
+            plane->commit_req = true;
+        }
+        if (spe->coefficients && (spe->coefficients != plane->coefficients || spe->range != plane->range))
+        {
+            wp_color_representation_surface_v1_set_coefficients_and_range(plane->color_rep, spe->coefficients, spe->range);
+            plane->coefficients = spe->coefficients;
+            plane->range = spe->range;
+            plane->commit_req = true;
+        }
+    }
+#endif
+#if HAVE_WAYLAND_COLOR_MANAGEMENT
+    plane_set_image_desc(spe->vd, plane, spe->cm_desc);
+#endif
+
     plane->trans = spe->trans;
     plane->src_rect = spe->src_rect;
     plane->dst_rect = dst_rect;
@@ -1898,6 +2730,11 @@ wl_dmabuf_prepare(vout_display_t *vd, picture_t *pic,
         spe->dst_rect = sys->video_dst_rect;
         spe->orig_rect = spe->dst_rect;
 
+        spe_set_color_info(sys, spe, &pic->format);
+#if HAVE_WAYLAND_COLOR_MANAGEMENT
+        spe->cm_desc = cm_desc_get(vd, sys, &pic->format);
+#endif
+
         if (sys->video_spe_prep)
         {
             if (!sys->bkg_null)
@@ -1972,7 +2809,7 @@ wl_dmabuf_prepare(vout_display_t *vd, picture_t *pic,
 static void
 do_resize(vout_display_t * const vd, vout_display_sys_t * const sys)
 {
-    if (!sys->bkg_viewport)
+    if (!sys->bkg_setup)
         return;
 
     for (unsigned int i = PLANE_VID; i != PLANE_SUB + MAX_SUBPICS; ++i)
@@ -1983,7 +2820,8 @@ do_resize(vout_display_t * const vd, vout_display_sys_t * const sys)
         plane_set_rect(sys, plane, spe);
     }
 
-    if (sys->bkg_viewport != NULL && (vd->cfg->display.width != sys->bkg_w || vd->cfg->display.height != sys->bkg_h))
+    if (sys->bkg_viewport != NULL &&
+        (vd->cfg->display.width != sys->bkg_w || vd->cfg->display.height != sys->bkg_h))
     {
         msg_Dbg(vd, "Resize background: %dx%d", vd->cfg->display.width, vd->cfg->display.height);
         commit_req(sys, PLANE_BKG);
@@ -1991,6 +2829,82 @@ do_resize(vout_display_t * const vd, vout_display_sys_t * const sys)
     sys->bkg_w = vd->cfg->display.width;
     sys->bkg_h = vd->cfg->display.height;
 }
+
+static pres_cb_env_t *
+pce_new(pres_stats_env_t * const pse, const uint64_t pts)
+{
+    pres_cb_env_t * pce = malloc(sizeof(*pce));
+    if (pce == NULL)
+        return NULL;
+    pce->pse = pres_stats_ref(pse);
+    pce->pts = pts;
+    return pce;
+}
+
+static void
+pce_free(pres_cb_env_t * const pce)
+{
+    pres_stats_unref(&pce->pse);
+    free(pce);
+}
+
+static void
+presentation_sync_output_cb(void *data,
+            struct wp_presentation_feedback *wp_presentation_feedback,
+            struct wl_output *output)
+{
+    (void)data;
+    (void)wp_presentation_feedback;
+    (void)output;
+}
+
+// Presented/Discarded can occur after close has finished so need to
+static void
+presentation_presented_cb(void *data,
+          struct wp_presentation_feedback *wp_presentation_feedback,
+          uint32_t tv_sec_hi,
+          uint32_t tv_sec_lo,
+          uint32_t tv_nsec,
+          uint32_t refresh,
+          uint32_t seq_hi,
+          uint32_t seq_lo,
+          uint32_t flags)
+{
+    pres_cb_env_t * const pce = data;
+    pres_stats_env_t * const pse = pce->pse;
+    (void)tv_sec_hi;
+    (void)tv_sec_lo;
+    (void)tv_nsec;
+    (void)refresh;
+    (void)seq_hi;
+    (void)seq_lo;
+    (void)flags;
+
+    wp_presentation_feedback_destroy(wp_presentation_feedback);
+
+    ++pse->w_display;
+    pce_free(pce);
+}
+
+static void
+presentation_discarded_cb(void *data,
+          struct wp_presentation_feedback *wp_presentation_feedback)
+{
+    // feedback object implicitly destroyed
+    pres_cb_env_t * const pce = data;
+    pres_stats_env_t * const pse = pce->pse;
+
+    wp_presentation_feedback_destroy(wp_presentation_feedback);
+
+    ++pse->w_discard;
+    pce_free(pce);
+}
+
+static const struct wp_presentation_feedback_listener presentation_feedback_listener = {
+    .sync_output = presentation_sync_output_cb,
+    .presented = presentation_presented_cb,
+    .discarded = presentation_discarded_cb,
+};
 
 static void
 do_display(vout_display_t * const vd, vout_display_sys_t * const sys)
@@ -2022,10 +2936,25 @@ do_display(vout_display_t * const vd, vout_display_sys_t * const sys)
 
         if (plane->spe_next && atomic_load(&plane->spe_next->ready))
         {
+            if (shared_count_val(plane->in_flight) > 3)
+            {
+                msg_Warn(vd, "%s discarded due to Wayland congestion", i == PLANE_VID ? "Video" : "Sub");
+                spe_delete(&plane->spe_next);
+                continue;
+            }
+
             spe_delete(&plane->spe_cur);
             spe = plane->spe_cur = plane->spe_next;
             plane->spe_next = NULL;
             subpic_ent_attach(plane, spe, sys->eq);
+
+            if (i == PLANE_VID && sys->pse != NULL)
+            {
+                struct wp_presentation_feedback * feedback = wp_presentation_feedback(sys->bound.presentation, plane->surface);
+                wp_presentation_feedback_add_listener(feedback, &presentation_feedback_listener, pce_new(sys->pse, 0));
+                // * We unconditionally do a commit after this - if this is ever
+                // not the case we will need cleanup code for eq & feedback
+            }
         }
     }
 
@@ -2187,6 +3116,117 @@ static const struct wl_shm_listener shm_listener = {
     .format = shm_listener_format,
 };
 
+static void
+presentation_clock_id(void *data,
+                      struct wp_presentation * presentation,
+                      uint32_t clock_id)
+{
+    vout_display_t * const vd = data;
+    vout_display_sys_t * const sys = vd->sys;
+    (void)presentation;
+    sys->presentation_clock_id = clock_id;
+}
+
+static const struct wp_presentation_listener presentation_listener = {
+    .clock_id = presentation_clock_id,
+};
+
+
+#if HAVE_WAYLAND_COLOR_REPRESENTATION
+
+/**
+ * supported alpha modes
+ *
+ * When this object is created, it shall immediately send this
+ * event once for each alpha mode the compositor supports.
+ *
+ * For the definition of the supported values, see the
+ * wp_color_representation_surface_v1::alpha_mode enum.
+ * @param alpha_mode supported alpha mode
+ */
+static void color_representation_manager_supported_alpha_mode(void *data,
+                 struct wp_color_representation_manager_v1 *wp_color_representation_manager_v1,
+                 uint32_t alpha_mode)
+{
+    vout_display_t * const vd = data;
+    vout_display_sys_t * const sys = vd->sys;
+    VLC_UNUSED(wp_color_representation_manager_v1);
+
+    if (alpha_mode == WP_COLOR_REPRESENTATION_SURFACE_V1_ALPHA_MODE_STRAIGHT)
+        sys->has_straight_alpha = true;
+}
+
+/**
+ * supported matrix coefficients and ranges
+ *
+ * When this object is created, it shall immediately send this
+ * event once for each matrix coefficient and color range
+ * combination the compositor supports.
+ *
+ * For the definition of the supported values, see the
+ * wp_color_representation_surface_v1::coefficients and
+ * wp_color_representation_surface_v1::range enums.
+ * @param coefficients supported matrix coefficients
+ * @param range full range flag
+ */
+static void color_representation_manager_supported_coefficients_and_ranges(void *data,
+                      struct wp_color_representation_manager_v1 *wp_color_representation_manager_v1,
+                      uint32_t coefficients,
+                      uint32_t range)
+{
+    vout_display_t * const vd = data;
+    vout_display_sys_t * const sys = vd->sys;
+    VLC_UNUSED(wp_color_representation_manager_v1);
+    const unsigned int rmask = (range != WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_LIMITED) ? 1 : 2;
+
+    switch (coefficients)
+    {
+        case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_IDENTITY:
+            // Abuse UNDEF for RGB/IDENTITY
+            sys->primary_map[COLOR_PRIMARIES_UNDEF].coefficients = coefficients;
+            sys->primary_map[COLOR_PRIMARIES_UNDEF].ranges |= rmask;
+            break;
+        case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT601:
+            sys->primary_map[COLOR_PRIMARIES_BT601_525].coefficients = coefficients;
+            sys->primary_map[COLOR_PRIMARIES_BT601_525].ranges |= rmask;
+            sys->primary_map[COLOR_PRIMARIES_BT601_625].coefficients = coefficients;
+            sys->primary_map[COLOR_PRIMARIES_BT601_625].ranges |= rmask;
+            break;
+        case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709:
+            sys->primary_map[COLOR_PRIMARIES_BT709].coefficients = coefficients;
+            sys->primary_map[COLOR_PRIMARIES_BT709].ranges |= rmask;
+            break;
+        case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT2020:
+            sys->primary_map[COLOR_PRIMARIES_BT2020].coefficients = coefficients;
+            sys->primary_map[COLOR_PRIMARIES_BT2020].ranges |= rmask;
+            break;
+        case WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_FCC:
+            sys->primary_map[COLOR_PRIMARIES_FCC1953].coefficients = coefficients;
+            sys->primary_map[COLOR_PRIMARIES_FCC1953].ranges |= rmask;
+            break;
+        default:
+            break;
+    }
+}
+
+/**
+ * all features have been sent
+ *
+ * This event is sent when all supported features have been sent.
+ */
+static void color_representation_manager_done(void *data,
+         struct wp_color_representation_manager_v1 *wp_color_representation_manager_v1)
+{
+    VLC_UNUSED(data);
+    VLC_UNUSED(wp_color_representation_manager_v1);
+}
+
+static const struct wp_color_representation_manager_v1_listener color_representation_manager_v1_listener = {
+    .supported_alpha_mode = color_representation_manager_supported_alpha_mode,
+    .supported_coefficients_and_ranges = color_representation_manager_supported_coefficients_and_ranges,
+    .done = color_representation_manager_done,
+};
+#endif
 
 static void w_bound_add(vout_display_t * const vd, w_bound_t * const b,
                         struct wl_registry * const registry,
@@ -2228,12 +3268,46 @@ static void w_bound_add(vout_display_t * const vd, w_bound_t * const b,
             msg_Warn(vd, "Interface %s wanted v 3 got v %d", zwp_linux_dmabuf_v1_interface.name, vers);
     }
     else
+    if (sys->want_stats && strcmp(iface, wp_presentation_interface.name) == 0)
+    {
+        b->presentation = wl_registry_bind(registry, name, &wp_presentation_interface, 1);
+        wp_presentation_add_listener(b->presentation, &presentation_listener, vd);
+    }
+#if HAVE_WAYLAND_SINGLE_PIXEL_BUFFER
+    else
     if (strcmp(iface, wp_single_pixel_buffer_manager_v1_interface.name) == 0)
         b->single_pixel_buffer_manager_v1 = wl_registry_bind(registry, name, &wp_single_pixel_buffer_manager_v1_interface, 1);
+#endif
+#if HAVE_WAYLAND_COLOR_REPRESENTATION
+    else
+    if (strcmp(iface, wp_color_representation_manager_v1_interface.name) == 0)
+    {
+        b->color_representation_manager_v1 = wl_registry_bind(registry, name, &wp_color_representation_manager_v1_interface, 1);
+        wp_color_representation_manager_v1_add_listener(b->color_representation_manager_v1, &color_representation_manager_v1_listener, vd);
+    }
+#endif
+#if HAVE_WAYLAND_COLOR_MANAGEMENT
+    else
+    if (sys->use_color_management && strcmp(iface, wp_color_manager_v1_interface.name) == 0)
+    {
+        const uint32_t v = MIN(vers, MIN((uint32_t)wp_color_manager_v1_interface.version, 3));
+        sys->cm.version = v;
+        b->color_manager_v1 = wl_registry_bind(registry, name, &wp_color_manager_v1_interface, v);
+        wp_color_manager_v1_add_listener(b->color_manager_v1, &color_manager_v1_listener, vd);
+    }
+#endif
 }
 
 static void w_bound_destroy(w_bound_t * const b)
 {
+#if HAVE_WAYLAND_COLOR_MANAGEMENT
+    if (b->color_manager_v1 != NULL)
+        wp_color_manager_v1_destroy(b->color_manager_v1);
+#endif
+#if HAVE_WAYLAND_COLOR_REPRESENTATION
+    if (b->color_representation_manager_v1 != NULL)
+        wp_color_representation_manager_v1_destroy(b->color_representation_manager_v1);
+#endif
     if (b->viewporter != NULL)
         wp_viewporter_destroy(b->viewporter);
     if (b->linux_dmabuf_v1 != NULL)
@@ -2244,8 +3318,12 @@ static void w_bound_destroy(w_bound_t * const b)
         wl_compositor_destroy(b->compositor);
     if (b->shm != NULL)
         wl_shm_destroy(b->shm);
+    if (b->presentation != NULL)
+        wp_presentation_destroy(b->presentation);
+#if HAVE_WAYLAND_SINGLE_PIXEL_BUFFER
     if (b->single_pixel_buffer_manager_v1)
         wp_single_pixel_buffer_manager_v1_destroy(b->single_pixel_buffer_manager_v1);
+#endif
     memset(b, 0, sizeof(*b));
 }
 
@@ -2302,7 +3380,7 @@ registry_scan(vout_display_t * const vd, vout_display_sys_t * const sys)
         .vd = vd
     };
 
-    pollqueue_callback_once(rsbe.eq->pq, registry_scan_bounce_cb, &rsbe);
+    eq_callback_once(rsbe.eq, registry_scan_bounce_cb, &rsbe);
 
     eventq_sync(rsbe.eq);
     // Registry callback provokes shm & fmt callbacks so another sync needed
@@ -2341,19 +3419,31 @@ static void Close(vout_display_t *vd)
     if (sys->embed == NULL)
         goto no_window;
 
-    if (sys->want_stats)
-        msg_stats(vd, &sys->stats);
-
     if (bkg_surface_get_lock(vd, sys) != NULL)
     {
         unmap_all(sys, true);
         bkg_surface_unlock(vd, sys);
     }
+    else
+    {
+        unmap_all(sys, false);
+    }
+
+    // w_display/w_discard updated in unmap_all
+    if (sys->want_stats)
+        msg_stats(vd, &sys->stats);
 
     region_destroy(&sys->region_all);
     region_destroy(&sys->region_none);
 
     pollqueue_finish(&sys->speq);
+
+#if HAVE_WAYLAND_COLOR_MANAGEMENT
+    cm_desc_unref(&sys->cm.cur);
+    // Make sure any pending image description creates (which use the
+    // manager) have run before we destroy it
+    eventq_sync(sys->eq);
+#endif
 
     w_bound_destroy(&sys->bound);
 
@@ -2430,6 +3520,9 @@ static int Open(vout_display_t *vd,
 
     sys->use_shm = var_InheritBool(vd, WL_DMABUF_USE_SHM_NAME);
     sys->chequerboard = var_InheritBool(vd, WL_DMABUF_CHEQUERBOARD_NAME);
+    sys->use_color_management = var_InheritBool(vd, WL_DMABUF_COLOR_MANAGEMENT_NAME);
+    // Must be set before registry_scan as it controls binding wp_presentation
+    sys->want_stats = var_InheritBool(vd, WL_DMABUF_STATS_NAME);
 
         /* Get window */
     sys->embed = vd->cfg->window;
@@ -2478,6 +3571,15 @@ static int Open(vout_display_t *vd,
     if (!sys->use_shm && sys->bound.linux_dmabuf_v1 == NULL) {
         msg_Warn(vd, "Interface %s missing", zwp_linux_dmabuf_v1_interface.name);
         goto error;
+    }
+
+    if (sys->bound.presentation == NULL)
+    {
+        msg_Warn(vd, "Interface %s missing - presentation stats not availible", wp_presentation_interface.name);
+    }
+    else
+    {
+        sys->pse = pres_stats_new(sys->eq);
     }
 
     fmt_list_sort(&sys->dmabuf_fmts);
@@ -2543,7 +3645,6 @@ static int Open(vout_display_t *vd,
 
     place_rects(vd, vd->cfg);
 
-    sys->want_stats = var_InheritBool(vd, WL_DMABUF_STATS_NAME);
 
     vd->info = (vout_display_info_t){
         .subpicture_chromas = sys->subpic_chromas,
@@ -2584,5 +3685,6 @@ vlc_module_begin()
     add_bool(WL_DMABUF_ENABLE_NAME, true, WL_DMABUF_ENABLE_TEXT, WL_DMABUF_ENABLE_LONGTEXT)
     add_bool(WL_DMABUF_USE_SHM_NAME, false, WL_DMABUF_USE_SHM_TEXT, WL_DMABUF_USE_SHM_LONGTEXT)
     add_bool(WL_DMABUF_CHEQUERBOARD_NAME, false, WL_DMABUF_CHEQUERBOARD_TEXT, WL_DMABUF_CHEQUERBOARD_LONGTEXT)
+    add_bool(WL_DMABUF_COLOR_MANAGEMENT_NAME, true, WL_DMABUF_COLOR_MANAGEMENT_TEXT, WL_DMABUF_COLOR_MANAGEMENT_LONGTEXT)
     add_bool(WL_DMABUF_STATS_NAME, false, WL_DMABUF_STATS_TEXT, WL_DMABUF_STATS_LONGTEXT)
 vlc_module_end()
