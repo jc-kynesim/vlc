@@ -26,6 +26,7 @@
 #include "config.h"
 #endif
 
+#include <ctype.h>
 #include <errno.h>
 #include <pthread.h>
 
@@ -1136,17 +1137,31 @@ OpenDrmVout(vout_display_t *vd, video_format_t *fmtp, vlc_video_context *vctx)
         };
 
         if (display_name && strcasecmp(display_name, "auto") != 0) {
-            if (strcasecmp(display_name, "hdmi-1") == 0)
-                conn_name = "HDMI-A-1";
-            else if (strcasecmp(display_name, "hdmi-2") == 0)
-                conn_name = "HDMI-A-2";
-            else
-                conn_name = display_name;
+            // Expand hdmi-<number> to HDMI-A-<number>
+            if (strncasecmp(display_name, "hdmi-", 5) == 0 &&
+                isdigit((unsigned char)display_name[5])) {
+                unsigned long hdmi_no;
+                char * p;
+
+                hdmi_no = strtoul(display_name + 5, &p, 10);
+                if (*p == 0) {
+                    free(display_name);
+                    if (asprintf(&display_name, "HDMI-A-%lu", hdmi_no) == -1) {
+                        display_name = NULL;
+                        ret = VLC_ENOMEM;
+                        goto fail;
+                    }
+                }
+            }
+            conn_name = display_name;
         }
 
         dname = conn_name != NULL ? conn_name : "<auto>";
 
-        sys->du = drmu_env_new_xlease(&log);
+        // If we don't have a DISPLAY env variable there is no point looking
+        // for an X lease
+        if (getenv("DISPLAY") != NULL)
+            sys->du = drmu_env_new_xlease(&log);
 
         if (sys->du == NULL) {
             if (drmu_scan_output(conn_name, &log, &sys->du, &sys->dout) == 0)
@@ -1378,6 +1393,6 @@ vlc_module_begin()
     add_string(DRM_VOUT_DISPLAY_NAME,      "auto", DRM_VOUT_DISPLAY_TEXT, DRM_VOUT_DISPLAY_LONGTEXT)
     add_string(DRM_VOUT_MODULE_NAME,       DRM_MODULE, DRM_VOUT_MODULE_TEXT, DRM_VOUT_MODULE_LONGTEXT)
 
-    set_callback_display(OpenDrmVout, 16)  // 1 point better than ASCII art
+    set_callback_display(OpenDrmVout, 32)  // 2 points better than drm(30), caca(15)
 vlc_module_end()
 
