@@ -1041,6 +1041,11 @@ static int Start (audio_output_t *aout, audio_sample_format_t *restrict fmt)
                 break;
         }
 
+        // HBR (8 channel) passthrough (TrueHD, MLP, DTS-HD MA) is sent as
+        // 4 x 192k so the channel status rate should say 768k
+        if (passthrough == PASSTHROUGH_HDMI && channels == 8)
+            aes3 = IEC958_AES3_CON_FS_768000;
+
         if (asprintf (&devbuf, "%s%cAES0=0x%x,AES1=0x%x,AES2=0x%x,AES3=0x%x",
                       device, sep,
                       IEC958_AES0_CON_EMPHASIS_NONE | IEC958_AES0_NONAUDIO,
