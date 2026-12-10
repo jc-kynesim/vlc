@@ -9,7 +9,10 @@ def genQrc(out, files, prefix):
 ''')
     for f in files:
         alias = os.path.basename(f)
-        abspath = os.path.abspath(f)
+        # Use the canonical path: qmlcachegen resolves symlinks in its
+        # input file name before looking it up in the qrc, so a path
+        # through a symlinked directory would not match
+        abspath = os.path.realpath(f)
         out.write(f'    <file alias="{alias}">{abspath}</file>\n')
     out.write('''  </qresource>
 </RCC>
