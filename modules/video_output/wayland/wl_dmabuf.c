@@ -303,6 +303,7 @@ struct vout_display_sys_t
     picpool_ctl_t * subpic_pool;
     subplane_t planes[MAX_SUBPICS + 2];
     subpic_ent_t * video_spe_prep;
+    bool video_prep_failed;
     struct wl_callback * video_frame_callback;
     vlc_fourcc_t * subpic_chromas;
 
@@ -2668,14 +2669,23 @@ static void Prepare(vout_display_t *vd, picture_t *pic, subpicture_t *subpic)
             spe_delete(&sys->video_spe_prep);
             ++sys->stats.frame_discard;
         }
-        sys->video_spe_prep = spe;
 
-        if (drmu_format_vlc_to_drm_prime(&pic->format, NULL) == 0)
-            copy_subpic_to_w_buffer(vd, sys, pic, 0xff, &spe->vdre, &spe->wb);
+        if ((drmu_format_vlc_to_drm_prime(&pic->format, NULL) == 0 ?
+                copy_subpic_to_w_buffer(vd, sys, pic, 0xff, &spe->vdre, &spe->wb) :
+                do_display_dmabuf(vd, sys, pic, &spe->vdre, &spe->wb)) != VLC_SUCCESS)
+        {
+            // Drop this frame rather than attaching a NULL buffer
+            spe_free(spe);
+            ++sys->stats.frame_discard;
+            sys->video_prep_failed = true;
+        }
         else
-            do_display_dmabuf(vd, sys, pic, &spe->vdre, &spe->wb);
-        atomic_store(&spe->ready, 1);
-        wl_display_flush(video_display(sys)); // Kick off any work required by Wayland
+        {
+            sys->video_spe_prep = spe;
+            sys->video_prep_failed = false;
+            atomic_store(&spe->ready, 1);
+            wl_display_flush(video_display(sys)); // Kick off any work required by Wayland
+        }
     }
 
     // Attempt to import the subpics
@@ -2906,7 +2916,8 @@ static void Display(vout_display_t *vd, picture_t *pic, subpicture_t *subpic)
 
     if (!sys->video_spe_prep)
     {
-        msg_Warn(vd, "No prepared video spe");
+        if (!sys->video_prep_failed)
+            msg_Warn(vd, "No prepared video spe");
         goto done;
     }
 
