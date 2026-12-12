@@ -3512,7 +3512,7 @@ static int Open(vlc_object_t *obj)
     sys->region_all = wl_compositor_create_region(video_compositor(sys));
     wl_region_add(sys->region_all, 0, 0, INT32_MAX, INT32_MAX);
     sys->region_none = wl_compositor_create_region(video_compositor(sys));
-    wl_region_add(sys->region_all, 0, 0, 0, 0);
+    wl_region_add(sys->region_none, 0, 0, 0, 0);
 
     vd->fmt = req_fmt;
 
