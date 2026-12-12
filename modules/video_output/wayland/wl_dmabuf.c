@@ -2582,13 +2582,13 @@ plane_set_rect(vout_display_sys_t * const sys, subplane_t * const plane, const s
     if (!place_xy_eq(dst_rect, plane->dst_rect))
     {
         wl_subsurface_set_position(plane->subsurface, scale_dst(sys, dst_rect.x), scale_dst(sys, dst_rect.y));
-        plane->commit_req = true;
+        commit_req(sys, plane->commit_parent); // Subsurface pos needs parent commit (video)
     }
     if (!place_wh_eq(dst_rect, plane->dst_rect))
     {
         wp_viewport_set_destination(plane->viewport,
                                     scale_dst(sys, dst_rect.width), scale_dst(sys, dst_rect.height));
-        commit_req(sys, plane->commit_parent); // Subsurface pos needs parent commit (video)
+        plane->commit_req = true;
     }
 
 #if HAVE_WAYLAND_COLOR_REPRESENTATION
