@@ -2401,8 +2401,8 @@ transform_from_fmt(const video_format_t * const fmt, vout_display_place_t * cons
 
         case ORIENT_ROTATED_180: // ORIENT_BOTTOM_RIGHT,
             *s = (vout_display_place_t){
-                .x      = by_offset,
-                .y      = rx_offset,
+                .x      = rx_offset,
+                .y      = by_offset,
                 .width  = fmt->i_visible_width,
                 .height = fmt->i_visible_height};
             return WL_OUTPUT_TRANSFORM_180;
