@@ -662,7 +662,7 @@ fmt_list_sort(fmt_list_t * const fl)
     for (unsigned int i = 1; i != fl->len; ++i)
     {
         if (fl->fmts[i].fmt != fl->fmts[n].fmt || fl->fmts[i].mod != fl->fmts[n].mod)
-            fl->fmts[n++] = fl->fmts[i];
+            fl->fmts[++n] = fl->fmts[i];
     }
     fl->len = n + 1;
 }
