@@ -1546,8 +1546,11 @@ vdre_add_check(video_dmabuf_release_env_t * const vdre, atomic_int * const pa)
 static void
 vdre_add_pt(video_dmabuf_release_env_t * const vdre, struct pollqueue * pq, int fd)
 {
+    struct polltask * const pt = polltask_new(pq, fd, POLLOUT, vdre_polltask_cb, vdre);
+
     assert(vdre->pt_count < AV_DRM_MAX_PLANES);
-    vdre->pt[vdre->pt_count++] = polltask_new(pq, fd, POLLOUT, vdre_polltask_cb, vdre);
+    if (pt != NULL)
+        vdre->pt[vdre->pt_count++] = pt;
 }
 
 static void
@@ -1561,6 +1564,9 @@ static video_dmabuf_release_env_t *
 vdre_new_dh(struct dmabuf_h *const dh, struct pollqueue *const pq)
 {
     video_dmabuf_release_env_t * const vdre = vdre_new_null();
+
+    if (vdre == NULL)
+        return NULL;
 
     vdre->dma_rel_fn = vdre_dh_rel_cb;
     vdre->dma_rel_v = dh;
@@ -2048,7 +2054,7 @@ spe_delete(subpic_ent_t ** const ppspe)
 static int
 spe_convert(subpic_ent_t * const spe)
 {
-    if (spe->pt != NULL)
+    if (spe != NULL && spe->pt != NULL)
         pollqueue_add_task(spe->pt, 0);
     return 0;
 }
@@ -2287,7 +2293,7 @@ make_background_and_video(vout_display_t * const vd, vout_display_sys_t * const 
         const unsigned int width = sys->chequerboard ? 640 : 32;
         const unsigned int height = sys->chequerboard ? 480 : 32;
         const unsigned int stride = width * 4;
-        struct dmabuf_h * const dh = picpool_get(sys->subpic_pool, stride * height);
+        struct dmabuf_h * dh = picpool_get(sys->subpic_pool, stride * height);
         const AVDRMFrameDescriptor dfd = {
             .nb_objects = 1,
             .objects = {{
@@ -2307,7 +2313,12 @@ make_background_and_video(vout_display_t * const vd, vout_display_sys_t * const 
             goto error;
         }
 
-        vdre = vdre_new_dh(dh, sys->pollq);
+        if ((vdre = vdre_new_dh(dh, sys->pollq)) == NULL)
+        {
+            msg_Err(vd, "Failed to alloc vdre");
+            dmabuf_unref(&dh);
+            goto error;
+        }
 
         dmabuf_write_start(dh);
         if (sys->chequerboard)
@@ -2855,10 +2866,14 @@ do_display(vout_display_t * const vd, vout_display_sys_t * const sys)
 
             if (i == PLANE_VID && sys->pse != NULL)
             {
-                struct wp_presentation_feedback * feedback = wp_presentation_feedback(sys->bound.presentation, plane->surface);
-                wp_presentation_feedback_add_listener(feedback, &presentation_feedback_listener, pce_new(sys->pse, 0));
-                // * We unconditionally do a commit after this - if this is ever
-                // not the case we will need cleanup code for eq & feedback
+                pres_cb_env_t * const pce = pce_new(sys->pse, 0);
+                if (pce != NULL)
+                {
+                    struct wp_presentation_feedback *feedback = wp_presentation_feedback(sys->bound.presentation, plane->surface);
+                    wp_presentation_feedback_add_listener(feedback, &presentation_feedback_listener, pce);
+                    // * We unconditionally do a commit after this - if this is ever
+                    // not the case we will need cleanup code for eq & feedback
+                }
             }
         }
     }
