@@ -1953,8 +1953,10 @@ spe_set_color_info(const vout_display_sys_t * const sys, subpic_ent_t * const sp
         primaries = COLOR_PRIMARIES_UNDEF;
     }
 
-    spe->coefficients = primaries < 0 || primaries >= ARRAY_SIZE(sys->primary_map) ? 0 :
-        sys->primary_map[primaries].coefficients;
+    if (primaries < 0 || primaries >= ARRAY_SIZE(sys->primary_map))
+        primaries = COLOR_PRIMARIES_UNDEF;
+
+    spe->coefficients = sys->primary_map[primaries].coefficients;
     spe->range = sys->primary_map[primaries].ranges == 1 ?
             WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_FULL :
         sys->primary_map[primaries].ranges == 2 ?
