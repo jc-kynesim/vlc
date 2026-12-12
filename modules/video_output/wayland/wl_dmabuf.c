@@ -389,7 +389,7 @@ static void
 msg_stats(vout_display_t * const vd, const struct display_stats_s * const s)
 {
     unsigned int tframes = (s->frame_n + s->frame_discard);
-    unsigned int frx1000 = tframes < 2 ? 0 :
+    unsigned int frx1000 = tframes < 2 || s->time_frameN == s->time_frame0 ? 0 :
             (unsigned int)((uint64_t)(tframes - 1) * 1000000000ULL / (s->time_frameN - s->time_frame0));
     msg_Info(vd, "Frames: Total: %d, Discarded %d, Display %d: Presented %d, Dropped %d, FpS(total):%d.%03d",
              tframes, s->frame_discard, s->frame_display,
@@ -397,6 +397,16 @@ msg_stats(vout_display_t * const vd, const struct display_stats_s * const s)
              frx1000 / 1000, frx1000 % 1000);
 }
 
+
+// A frame that was counted as displayed (frame_n & frame_display) in
+// Display/do_display has been dropped before it was attached to a surface
+static void
+stats_display_to_discard(struct display_stats_s * const s)
+{
+    --s->frame_n;
+    --s->frame_display;
+    ++s->frame_discard;
+}
 
 static inline struct wl_display *
 video_display(const vout_display_sys_t * const sys)
@@ -2171,11 +2181,17 @@ unmap_all(vout_display_sys_t * const sys, const bool bkg_valid)
 {
     clear_all_buffers(sys, bkg_valid);
 
-    pres_stats_finish(&sys->pse, &sys->stats);
-
     // Free subpic resources
     for (unsigned int i = MAX_SUBPICS + PLANE_SUB - 1; i >= PLANE_VID; --i)
         plane_destroy(sys->planes + i);
+
+    if (sys->pse)
+    {
+        // Wait for stats after destroying the surfaces. This requires the
+        // compositor to complete all its presentation callbacks.
+        wl_display_flush(video_display(sys));
+        pres_stats_finish(&sys->pse, &sys->stats);
+    }
 
     sys->bkg_setup = false;
     viewport_destroy(&sys->bkg_viewport);
@@ -2350,6 +2366,11 @@ make_background_and_video(vout_display_t * const vd, vout_display_sys_t * const 
     commit_req(sys, PLANE_BKG);
 
     bkg_surface_unlock(vd, sys);
+
+    // (Re)create presentation stats - unmap_all (e.g. on embed surface
+    // change) finishes any previous pse, accumulating into sys->stats
+    if (sys->pse == NULL && sys->bound.presentation != NULL)
+        sys->pse = pres_stats_new(sys->eq);
 
     return VLC_SUCCESS;
 
@@ -2819,6 +2840,8 @@ do_display(vout_display_t * const vd, vout_display_sys_t * const sys)
             {
                 msg_Warn(vd, "%s discarded due to Wayland congestion", i == PLANE_VID ? "Video" : "Sub");
                 spe_delete(&plane->spe_next);
+                if (i == PLANE_VID)
+                    stats_display_to_discard(&sys->stats);
                 continue;
             }
 
@@ -2873,7 +2896,8 @@ static void Display(vout_display_t *vd, picture_t *pic, subpicture_t *subpic)
     {
         msg_Warn(vd, "Current video spe discarded");
         spe_delete(&sys->planes[PLANE_VID].spe_next);
-        ++sys->stats.frame_discard;
+        // Was counted as displayed by the do_display that failed to use it
+        stats_display_to_discard(&sys->stats);
     }
     sys->planes[PLANE_VID].spe_next = sys->video_spe_prep;
     sys->video_spe_prep = NULL;
@@ -3374,6 +3398,7 @@ static int Open(vlc_object_t *obj)
     sys->use_shm = var_InheritBool(vd, WL_DMABUF_USE_SHM_NAME);
     sys->chequerboard = var_InheritBool(vd, WL_DMABUF_CHEQUERBOARD_NAME);
     sys->use_color_management = var_InheritBool(vd, WL_DMABUF_COLOR_MANAGEMENT_NAME);
+    sys->want_stats = var_InheritBool(vd, WL_DMABUF_STATS_NAME);
 
         /* Get window */
     sys->embed = vout_display_NewWindow(vd, VOUT_WINDOW_TYPE_WAYLAND);
@@ -3429,14 +3454,9 @@ static int Open(vlc_object_t *obj)
         goto error;
     }
 
-    if (sys->bound.presentation == NULL)
-    {
-        msg_Warn(vd, "Interface %s missing - presentation stats not availible", wp_presentation_interface.name);
-    }
-    else
-    {
-        sys->pse = pres_stats_new(sys->eq);
-    }
+    // pse is created when the background & video surfaces are made
+    if (sys->want_stats && sys->bound.presentation == NULL)
+        msg_Warn(vd, "Interface %s missing - presentation stats not available", wp_presentation_interface.name);
 
     fmt_list_sort(&sys->dmabuf_fmts);
     fmt_list_sort(&sys->shm_fmts);
@@ -3497,8 +3517,6 @@ static int Open(vlc_object_t *obj)
     vd->fmt = req_fmt;
 
     place_rects(vd, vd->cfg);
-
-    sys->want_stats = var_InheritBool(vd, WL_DMABUF_STATS_NAME);
 
     // If we can invalidate the pic pool then DRI is disabled - we want DRI
     vd->info = (vout_display_info_t){
