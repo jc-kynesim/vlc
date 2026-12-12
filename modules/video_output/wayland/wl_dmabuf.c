@@ -1,6 +1,7 @@
 /**
- * @file shm.c
- * @brief Wayland shared memory video output module for VLC media player
+ * @file wl_dmabuf.c
+ * @brief Wayland dmabuf video output module for VLC media
+ *        player
  */
 /*****************************************************************************
  * Copyright © 2014, 2017 Rémi Denis-Courmont
