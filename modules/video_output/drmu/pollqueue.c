@@ -95,6 +95,8 @@ polltask_new2(struct pollqueue *const pq,
 
     if (!events && fd != -1)
         return NULL;
+    if (!fn)
+        return NULL;
 
     pt = malloc(sizeof(*pt));
     if (!pt)
@@ -135,11 +137,15 @@ int pollqueue_timer_once(struct pollqueue *const pq,
                          void *const v,
                          const int timeout_ms)
 {
-    struct polltask * const pt = polltask_new2(pq, -1, 0, fn, v, POLLTASK_FLAG_ONCE);
-    if (pt == NULL)
-        return -ENOMEM;
-    pollqueue_add_task(pt, timeout_ms);
-    return 0;
+    if (!fn)
+        return -EINVAL;
+    else {
+        struct polltask *const pt = polltask_new2(pq, -1, 0, fn, v, POLLTASK_FLAG_ONCE);
+        if (pt == NULL)
+            return -ENOMEM;
+        pollqueue_add_task(pt, timeout_ms);
+        return 0;
+    }
 }
 
 int
@@ -274,26 +280,28 @@ static uint64_t pollqueue_now(int timeout)
 
 void pollqueue_add_task(struct polltask *const pt, const int timeout)
 {
-    bool prodme = false;
-    struct pollqueue * const pq = pt->q;
-    const uint64_t timeout_time = timeout < 0 ? 0 : pollqueue_now(timeout);
+    if (pt != NULL) {
+        bool prodme = false;
+        struct pollqueue * const pq = pt->q;
+        const uint64_t timeout_time = timeout < 0 ? 0 : pollqueue_now(timeout);
 
-    pthread_mutex_lock(&pq->lock);
-    if (pt->state == POLLTASK_UNQUEUED || pt->state == POLLTASK_RUNNING) {
-        if (pq->tail)
-            pq->tail->next = pt;
-        else
-            pq->head = pt;
-        pt->prev = pq->tail;
-        pt->next = NULL;
-        pt->state = POLLTASK_QUEUED;
-        pt->timeout = timeout_time;
-        pq->tail = pt;
-        prodme = !pq->no_prod;
+        pthread_mutex_lock(&pq->lock);
+        if (pt->state == POLLTASK_UNQUEUED || pt->state == POLLTASK_RUNNING) {
+            if (pq->tail)
+                pq->tail->next = pt;
+            else
+                pq->head = pt;
+            pt->prev = pq->tail;
+            pt->next = NULL;
+            pt->state = POLLTASK_QUEUED;
+            pt->timeout = timeout_time;
+            pq->tail = pt;
+            prodme = !pq->no_prod;
+        }
+        pthread_mutex_unlock(&pq->lock);
+        if (prodme)
+            pollqueue_prod(pq);
     }
-    pthread_mutex_unlock(&pq->lock);
-    if (prodme)
-        pollqueue_prod(pq);
 }
 
 static void *poll_thread(void *v)
@@ -548,7 +556,8 @@ static void pollqueue_free(struct pollqueue *const pq)
 
 struct pollqueue * pollqueue_ref(struct pollqueue *const pq)
 {
-    atomic_fetch_add(&pq->ref_count, 1);
+    if (pq != NULL)
+        atomic_fetch_add(&pq->ref_count, 1);
     return pq;
 }
 
