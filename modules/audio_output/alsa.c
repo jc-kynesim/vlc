@@ -496,6 +496,9 @@ static int Start (audio_output_t *aout, audio_sample_format_t *restrict fmt)
                     passthrough =
                         var_InheritBool(aout, "spdif") ? PASSTHROUGH_SPDIF :
                         sys->passthrough_types != NULL ? PASSTHROUGH_HDMI : PASSTHROUGH_NONE;
+                // Avoid trying to send anything down spdif that it can't do
+                if (passthrough == PASSTHROUGH_SPDIF && !AOUT_FMT_SPDIF(fmt))
+                    passthrough = PASSTHROUGH_NONE;
                 msg_Dbg(aout, "Passthrough %d for format %4.4s", passthrough, (const char *)&fmt->i_format);
             }
 
