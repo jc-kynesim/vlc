@@ -22,7 +22,14 @@ fi
 # Config substitution here really should have escaped '.'s but it isn't
 # really worth it. There is little chance they will cause false +ves
 BRANCH=$(git branch --show-current)
-BRANCH_VERSION=$(echo $BRANCH | awk "{match(\$0, /test\\/(${CONFIG_VERSION}.*)\\/.+/, a); print a[1];}")
+# Equivalent of gawk's match($0, /test\/(VER.*)\/.+/, a); print a[1] using
+# only POSIX awk (mawk, the Pi OS default, has no 3 arg match)
+BRANCH_VERSION=$(echo $BRANCH | awk -v v="$CONFIG_VERSION" '
+  match($0, "test/" v ".*/.+") {
+    s = substr($0, RSTART + 5)  # From after "test/" (.+ is greedy so to the end)
+    sub(/\/[^\/]+$/, "", s)     # Drop the final /component
+    print s
+  }')
 
 if [ "$BRANCH_VERSION" == "" ]; then
   echo Branch $BRANCH not expected format \(test/${CONFIG_VERSION}*/*\)
