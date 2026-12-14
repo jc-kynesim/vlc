@@ -360,7 +360,11 @@ bool VideoWidget::nativeEventFilter(const QByteArray &eventType, void *message, 
 void VideoWidget::showEvent(QShowEvent *event)
 {
     if (p_last_window && p_last_window->type == VOUT_WINDOW_TYPE_WAYLAND && p_last_window->handle.wl == NULL)
-        request(p_last_window);
+    {
+        // Window is current again so no need to remember it
+        if (request(p_last_window))
+            p_last_window = NULL;
+    }
     else
         QFrame::showEvent(event);
 }
@@ -369,13 +373,17 @@ void VideoWidget::hideEvent(QHideEvent *event)
 {
     if (p_window && p_window->type == VOUT_WINDOW_TYPE_WAYLAND && p_window->handle.wl != NULL)
     {
+        vout_window_t * const wnd = p_window;
+
         vlc_mutex_lock(&p_window->handle_lock);
         p_window->handle.wl = NULL;
         incnz(&p_window->handle_seq);
         vlc_mutex_unlock(&p_window->handle_lock);
 
-        p_last_window = p_window;
         release(false);
+        // Remember the window so showEvent can reattach it
+        // Must be after release() as that forgets it
+        p_last_window = wnd;
     }
     else
     {
@@ -495,6 +503,11 @@ void VideoWidget::mouseDoubleClickEvent( QMouseEvent *event )
 void VideoWidget::release( bool forced )
 {
     msg_Dbg( p_intf, "video widget is %s", forced ? "orphaned" : "released" );
+
+    // Called (synchronously) from WindowClose before the window is freed,
+    // possibly whilst we are hidden so p_window is already NULL. Forget any
+    // window kept by hideEvent so showEvent can't use it after it is freed.
+    p_last_window = NULL;
 
     if( stable )
     {
