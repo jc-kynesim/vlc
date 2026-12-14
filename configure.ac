@@ -3234,15 +3234,20 @@ PKG_ENABLE_MODULES_VLC([GLES2], [], [glesv2], [OpenGL ES v2 support], [disabled]
 dnl
 dnl DRM
 dnl
-AC_ARG_ENABLE(drm,
-  [  --enable-drm            DRM output support (default enabled)],, [
-    enable_drm="yes"
-])
+AC_ARG_ENABLE([drm],
+  AS_HELP_STRING([--disable-drm], [DRM output support (default auto)]))
 
 have_drm="no"
 AS_IF([test "${enable_drm}" != "no"], [
-  PKG_CHECK_MODULES(DRM, [libdrm])
-  have_drm="yes"
+  PKG_CHECK_MODULES([DRM], [libdrm], [
+    have_drm="yes"
+  ], [
+    AS_IF([test -n "${enable_drm}"], [
+      AC_MSG_ERROR([${DRM_PKG_ERRORS}.])
+    ], [
+      AC_MSG_WARN([${DRM_PKG_ERRORS}.])
+    ])
+  ])
 ])
 AM_CONDITIONAL([HAVE_DRM], [test "${have_drm}" = "yes"])
 
