@@ -31,14 +31,25 @@ typedef struct filter_sys_t {
     AVFrame *out_frame;
 } filter_sys_t;
 
+static void free_filters(filter_sys_t * const sys)
+{
+    av_frame_free(&sys->out_frame);
+    sys->has_out = false;
+    avfilter_graph_free(&sys->filter_graph);
+    sys->buffersink_ctx = NULL;
+    sys->buffersrc_ctx = NULL;
+}
+
 static void drmp_av_flush(filter_t * filter)
 {
-    // Nothing to do
-    VLC_UNUSED(filter);
-
 #if TRACE_ALL
     msg_Dbg(filter, "<<< %s", __func__);
 #endif
+
+    // There is no way to drop the frames held in a libavfilter graph
+    // (deinterlacers keep at least one) so throw it away and let it be
+    // recreated with the next frame
+    free_filters(filter->p_sys);
 }
 
 
@@ -174,10 +185,7 @@ fail:
     msg_Dbg(filter, "Filter init FAIL");
     avfilter_inout_free(&inputs);
     avfilter_inout_free(&outputs);
-    av_frame_free(&sys->out_frame);
-    avfilter_graph_free(&sys->filter_graph);
-    sys->buffersink_ctx = NULL;
-    sys->buffersrc_ctx = NULL;
+    free_filters(sys);
     return ret == AVERROR(ENOMEM) ? VLC_ENOMEM : VLC_EGENERIC;
 }
 
@@ -299,8 +307,7 @@ static void CloseDrmpAvDeinterlace(filter_t *filter)
     if (sys == NULL)
         return;
 
-    av_frame_free(&sys->out_frame);
-    avfilter_graph_free(&sys->filter_graph);
+    free_filters(sys);
     free(sys);
 }
 
