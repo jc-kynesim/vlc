@@ -1285,8 +1285,11 @@ static int OpenDrmVout(vlc_object_t *object)
                 hdmi_no = strtoul(display_name + 5, &p, 10);
                 if (*p == 0) {
                     free(display_name);
-                    if (asprintf(&display_name, "HDMI-A-%lu", hdmi_no) == -1)
-                        return VLC_ENOMEM;
+                    if (asprintf(&display_name, "HDMI-A-%lu", hdmi_no) == -1) {
+                        display_name = NULL;
+                        ret = VLC_ENOMEM;
+                        goto fail;
+                    }
                 }
             }
             conn_name = display_name;
