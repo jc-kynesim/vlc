@@ -483,9 +483,16 @@ static int write_buffer_dtshd( filter_t *p_filter, block_t *p_in_buf )
     if( vlc_dts_header_Parse( &core, p_in_buf->p_buffer,
                               p_in_buf->i_buffer ) != VLC_SUCCESS )
         return SPDIF_ERROR;
-    unsigned i_period = p_filter->fmt_out.audio.i_rate
-                      * (p_filter->fmt_out.audio.i_bytes_per_frame / p_filter->fmt_out.audio.i_frame_length) / 4
-                      * core.i_frame_length / core.i_rate;
+    /* The period is in IEC 61937 (2ch 16-bit) units at the encoded rate
+     * (768kHz for 8ch @ 192kHz). Some outputs (e.g. WASAPI) report that
+     * rate directly, others (e.g. ALSA, audiotrack) give the physical rate
+     * and frame size so scale by the number of 4 byte units per frame. A
+     * physical IEC 60958 rate is never above 192kHz. */
+    unsigned i_iec_rate = p_filter->fmt_out.audio.i_rate;
+    if( i_iec_rate <= 192000 )
+        i_iec_rate = i_iec_rate * ( p_filter->fmt_out.audio.i_bytes_per_frame
+                                    / p_filter->fmt_out.audio.i_frame_length ) / 4;
+    unsigned i_period = i_iec_rate * core.i_frame_length / core.i_rate;
 
     int i_subtype = dtshd_get_subtype( i_period );
     if( i_subtype == -1 )
