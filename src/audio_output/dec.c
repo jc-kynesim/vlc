@@ -217,26 +217,32 @@ static void aout_DecSilence (audio_output_t *aout, vlc_tick_t length, vlc_tick_t
 {
     aout_owner_t *owner = aout_owner (aout);
     const audio_sample_format_t *fmt = &owner->mixer_format;
-    size_t frame_count = (fmt->i_rate * length) / CLOCK_FREQ;
+    const size_t frame_count = (fmt->i_rate * length) / CLOCK_FREQ;
+    size_t frames_done = 0;
+    vlc_tick_t block_pts = pts;
 
     msg_Dbg (aout, "inserting %zu zero frames", frame_count);
-    while (frame_count != 0)
+    while (frames_done != frame_count)
     {
         // Block into something that has a multiple of 3 in case this is spdif
         // and we are going to substitute with pause blocks with a rep count of 3
-        const size_t frames = frame_count > 3072 ? 3072 : frame_count;
+        const size_t frames = frame_count - frames_done > 3072 ? 3072 : frame_count - frames_done;
+        vlc_tick_t next_pts;
         block_t *block = block_Alloc((size_t)((uint_fast64_t)frames * fmt->i_bytes_per_frame
                                       / fmt->i_frame_length));
         if (unlikely(block == NULL))
             return; /* uho! */
 
+        frames_done += frames;
+        next_pts = pts + (vlc_tick_t)((uint_fast64_t)frames_done * CLOCK_FREQ / fmt->i_rate);
+
         memset (block->p_buffer, 0, block->i_buffer);
         block->i_nb_samples = frames;
-        block->i_pts = pts;
-        block->i_dts = pts;
-        block->i_length = length;
+        block->i_pts = block_pts;
+        block->i_dts = block_pts;
+        block->i_length = next_pts - block_pts;
         aout_OutputPlay (aout, block);
-        frame_count -= frames;
+        block_pts = next_pts;
     }
 }
 
