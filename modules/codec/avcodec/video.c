@@ -495,24 +495,43 @@ static int OpenVideoCodec( decoder_t *p_dec )
     return 0;
 }
 
-static es_format_t hw_fail;
+// Last codec & size for which h/w decoder init failed. Shared by all decoder
+// instances (which may be in different threads - e.g. playback alongside
+// the preparser or thumbnailer) so protect with a lock. Only keep the fields
+// we compare - a copy of the whole es_format_t would hold pointers into
+// allocations owned (and later freed) by the decoder that set it.
+static vlc_mutex_t hw_fail_lock = VLC_STATIC_MUTEX;
+static struct {
+    vlc_fourcc_t i_codec;
+    unsigned int i_width;
+    unsigned int i_height;
+} hw_fail;
 
 static bool
 hw_check_bad(const es_format_t * const fmt)
 {
-    if (hw_fail.i_codec == fmt->i_codec &&
-        hw_fail.video.i_width  == fmt->video.i_width &&
-        hw_fail.video.i_height == fmt->video.i_height)
-        return true;
+    bool bad;
 
-    return false;
+    vlc_mutex_lock(&hw_fail_lock);
+    bad = hw_fail.i_codec == fmt->i_codec &&
+          hw_fail.i_width  == fmt->video.i_width &&
+          hw_fail.i_height == fmt->video.i_height;
+    vlc_mutex_unlock(&hw_fail_lock);
+
+    return bad;
 }
 
 static void
 hw_set_bad(const es_format_t * const fmt)
 {
-    if (fmt->video.i_width != 0 && fmt->video.i_height != 0)
-        hw_fail = *fmt;
+    if (fmt->video.i_width == 0 || fmt->video.i_height == 0)
+        return;
+
+    vlc_mutex_lock(&hw_fail_lock);
+    hw_fail.i_codec  = fmt->i_codec;
+    hw_fail.i_width  = fmt->video.i_width;
+    hw_fail.i_height = fmt->video.i_height;
+    vlc_mutex_unlock(&hw_fail_lock);
 }
 
 // True if the codec needs a DRM hw device context to produce DRM_PRIME
