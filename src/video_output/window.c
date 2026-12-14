@@ -71,6 +71,11 @@ vout_window_t *vout_window_New(vlc_object_t *obj, const char *module,
     else
         window->owner.resized = NULL;
 
+    /* The window module may use (and other threads may take) handle_lock
+     * from within Open so it must be initialised before the module loads */
+    vlc_mutex_init(&window->handle_lock);
+    vlc_object_set_destructor(window, vout_window_destructor);
+
     w->module = vlc_module_load(window, "vout window", module,
                                 module && *module,
                                 vout_window_start, window, cfg);
@@ -90,12 +95,6 @@ vout_window_t *vout_window_New(vlc_object_t *obj, const char *module,
     }
     else
         w->inhibit = NULL;
-
-    if (window->type == VOUT_WINDOW_TYPE_WAYLAND)
-    {
-        vlc_mutex_init(&window->handle_lock);
-        vlc_object_set_destructor(window, vout_window_destructor);
-    }
 
     return window;
 }
