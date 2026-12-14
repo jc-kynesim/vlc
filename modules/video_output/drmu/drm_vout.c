@@ -1235,10 +1235,12 @@ static int OpenDrmVout(vlc_object_t *object)
 
         dname = conn_name != NULL ? conn_name : "<auto>";
 
+#ifdef HAS_XLEASE
         // If we don't have a DISPLAY env variable there is no point looking
         // for an X lease
         if (getenv("DISPLAY") != NULL)
             sys->du = drmu_env_new_xlease(&log);
+#endif
 
         if (sys->du == NULL) {
             if (drmu_scan_output(conn_name, &log, &sys->du, &sys->dout) == 0)

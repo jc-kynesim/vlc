@@ -207,7 +207,7 @@ libdrm_vout_plugin_la_SOURCES = video_output/drmu/drm_vout.c \
 	video_output/drmu/drmu_writeback.h video_output/drmu/drmu_writeback.c \
 	video_output/drmu/drmu_poll.h video_output/drmu/drmu_poll.c \
 	video_output/drmu/drmu_log.h video_output/drmu/drmu.c \
-	video_output/drmu/drmu_xlease.c video_output/drmu/drmu_atomic.c \
+	video_output/drmu/drmu_atomic.c \
 	video_output/drmu/drmu_util.c video_output/drmu/drmu_util.h \
 	video_output/drmu/drmu_output.c video_output/drmu/drmu_output.h \
 	video_output/drmu/drmu_scan.c video_output/drmu/drmu_scan.h \
@@ -218,12 +218,13 @@ libdrm_vout_plugin_la_SOURCES = video_output/drmu/drm_vout.c \
 	video_output/drmu/drmu_math.c video_output/drmu/drmu_math.h \
 	video_output/drmu/pollqueue.c video_output/drmu/pollqueue.h
 nodist_libdrm_vout_plugin_la_SOURCES = video_output/drmu/sorted_fmts.h
-libdrm_vout_plugin_la_CFLAGS = $(AM_CFLAGS) -DHAS_SORTED_FMTS=1 -pthread -I/usr/include/libdrm -I$(builddir)/video_output/drmu
+libdrm_vout_plugin_la_CFLAGS = $(AM_CFLAGS) -DHAS_SORTED_FMTS=1 -pthread $(DRM_CFLAGS) -I$(builddir)/video_output/drmu
 libdrm_vout_plugin_la_LDFLAGS = $(AM_LDFLAGS) -pthread
-libdrm_vout_plugin_la_LIBADD = -ldrm -lxcb-randr -lxcb
-if HAVE_MMAL
-libdrm_vout_plugin_la_CFLAGS += -DHAS_ZC_CMA=1
-libdrm_vout_plugin_la_SOURCES += hw/mmal/mmal_cma_pic.h
+libdrm_vout_plugin_la_LIBADD = $(DRM_LIBS)
+if HAVE_XCB_RANDR
+libdrm_vout_plugin_la_SOURCES += video_output/drmu/drmu_xlease.c
+libdrm_vout_plugin_la_CFLAGS += -DHAS_XLEASE=1 $(XCB_RANDR_CFLAGS) $(XCB_CFLAGS)
+libdrm_vout_plugin_la_LIBADD += $(XCB_RANDR_LIBS) $(XCB_LIBS)
 endif
 if HAVE_DRM
 vout_LTLIBRARIES += libdrm_vout_plugin.la
