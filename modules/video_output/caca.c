@@ -160,13 +160,16 @@ static int Open(vlc_object_t *object)
     }
 
     const char *driver = NULL;
-// RPI: If driver is NULL then if we have X but DISPLAY is unset then somehow
-// the GL module becomes unloaded without anything noticing and that then
-// causes a segfault.
-//#ifdef __APPLE__
-#if 1
+#ifdef __APPLE__
     // Make sure we don't try to open a window.
     driver = "ncurses";
+#elif !defined(_WIN32)
+    // RPI: If driver is NULL then if we have X but DISPLAY is unset then somehow
+    // the GL module becomes unloaded without anything noticing and that then
+    // causes a segfault. So with no X display use ncurses - unless the user
+    // has chosen a driver with CACA_DRIVER (only read if driver is NULL).
+    if (getenv("DISPLAY") == NULL && getenv("CACA_DRIVER") == NULL)
+        driver = "ncurses";
 #endif
 
     sys->dp = caca_create_display_with_driver(sys->cv, driver);
