@@ -3230,6 +3230,7 @@ AS_IF([test "${have_gl}" = "yes"], [
 
 dnl OpenGL ES 2: depends on EGL 1.1
 PKG_ENABLE_MODULES_VLC([GLES2], [], [glesv2], [OpenGL ES v2 support], [disabled])
+AM_CONDITIONAL([HAVE_GLES2], [test -n "${LTLIBgles2}"])
 
 dnl
 dnl DRM
@@ -3250,6 +3251,17 @@ AS_IF([test "${enable_drm}" != "no"], [
   ])
 ])
 AM_CONDITIONAL([HAVE_DRM], [test "${have_drm}" = "yes"])
+
+dnl libavfilter - only used by the DRM deinterlacer
+have_avfilter="no"
+AS_IF([test "${have_drm}" = "yes" -a "${have_avcodec}" = "yes"], [
+  PKG_CHECK_MODULES([AVFILTER], [libavfilter], [
+    have_avfilter="yes"
+  ], [
+    AC_MSG_WARN([${AVFILTER_PKG_ERRORS}. DRM deinterlacer will not be built.])
+  ])
+])
+AM_CONDITIONAL([HAVE_AVFILTER], [test "${have_avfilter}" = "yes"])
 
 dnl
 dnl  Xlib
