@@ -220,12 +220,20 @@ bool VideoWidget::request( struct vout_window_t *p_wnd )
             QPlatformNativeInterface *qni = qApp->platformNativeInterface();
             assert(qni != NULL);
 
-            p_wnd->handle.wl = static_cast<wl_surface*>(
+            wl_surface * const surface = static_cast<wl_surface*>(
                 qni->nativeResourceForWindow(QByteArrayLiteral("surface"),
                                              window));
             p_wnd->display.wl = static_cast<wl_display*>(
                 qni->nativeResourceForIntegration(QByteArrayLiteral("wl_display")));
-            p_wnd->handle_seq = 1;
+
+            /* showEvent re-requests a window that may already be in use by a
+             * vout. Qt may reuse the address of the old (destroyed)
+             * wl_surface for the new one so always bump the seq (never reset
+             * it) so the vout notices the change. */
+            vlc_mutex_lock(&p_wnd->handle_lock);
+            p_wnd->handle.wl = surface;
+            incnz(&p_wnd->handle_seq);
+            vlc_mutex_unlock(&p_wnd->handle_lock);
             p_wnd->wl_surface_do_not_viewport = QT_CLAIMS_VIEWPORT;
             break;
         }
