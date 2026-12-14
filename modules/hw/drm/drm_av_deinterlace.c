@@ -199,7 +199,7 @@ static picture_t * drmp_av_deinterlace(filter_t * filter, picture_t * in_pic)
         goto fail;
     }
 
-    // drm_prime_attach_buf_to_pic can leave context NULL on OOM
+    // Shouldn't happen for DRM_PRIME pics but don't crash if it does
     if (pctx == NULL) {
         msg_Err(filter, "DRM_PRIME pic has no context");
         goto fail;
