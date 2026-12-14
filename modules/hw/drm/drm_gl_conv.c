@@ -57,11 +57,12 @@ update_icache(const opengl_tex_converter_t * const tc, EGLImageKHR image, pictur
     drm_gl_converter_t * const sys = tc->priv;
     struct icache_s * const s = sys->icache + sys->icache_n;
 
+    // Release whatever was in this slot before storing the new entry
+    unset_icache_ent(tc, s);
     s->last_image = image;
     // DRM buffer is held by the context, pictures can be in surprisingly
     // small pools for filters so let go of the pic and keep a ref on the
     // context
-    unset_icache_ent(tc, s);
     s->last_ctx = pic->context->copy(pic->context);
     sys->icache_n = sys->icache_n + 1 >= ICACHE_SIZE ? 0 : sys->icache_n + 1;
 }
