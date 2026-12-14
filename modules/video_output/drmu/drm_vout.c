@@ -1100,6 +1100,8 @@ static void CloseDrmVout(vout_display_t *vd)
 
     msg_Dbg(vd, "<<< %s", __func__);
 
+    drmu_atomic_unref(&sys->display_set);
+
     if (sys->wde != NULL)
         wb_display_done_cb(sys->wde, NULL);
     drmu_fb_unref(&sys->wb_fb);
