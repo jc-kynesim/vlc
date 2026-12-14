@@ -476,8 +476,8 @@ static int Start (audio_output_t *aout, audio_sample_format_t *restrict fmt)
                 {
                     // VLC_CODEC_UNKNOWN used as explicit "all"
                     const vlc_fourcc_t *p;
-                    for (p = sys->passthrough_types; *p != 0 || *p == VLC_CODEC_UNKNOWN; ++p)
-                        if (*p == fmt->i_format)
+                    for (p = sys->passthrough_types; *p != 0; ++p)
+                        if (*p == fmt->i_format || *p == VLC_CODEC_UNKNOWN)
                             break;
                     if (*p == 0)
                     {
