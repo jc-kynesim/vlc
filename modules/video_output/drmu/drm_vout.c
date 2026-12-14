@@ -661,8 +661,8 @@ subpics_done:
     }
 
     if (dfb == NULL) {
-        msg_Err(vd, "Failed to create frme buffer from pic");
-        return;
+        msg_Err(vd, "Failed to create frame buffer from pic");
+        goto fail;
     }
     // * Maybe scale cropping by vd->fmt.i_width/height / vd->source.i_width/height
     //   to get pic coord cropping
@@ -1178,7 +1178,7 @@ test_simple_plane_set(vout_display_t * const vd, vout_display_sys_t * const sys,
                       const drmu_rect_t dst_rect)
 {
     drmu_atomic_t *da = drmu_atomic_new(sys->du);
-    drmu_fb_t *fb;
+    drmu_fb_t *fb = NULL;
     int rv = -ENOMEM;
     const drmu_vlc_fmt_info_t * const fi = drmu_vlc_fmt_info_find_vlc(fmt);
 
