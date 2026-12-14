@@ -168,19 +168,23 @@ static vlc_fourcc_t * parse_passthrough(audio_output_t * const aout, const char 
             {.str = "all",    .val = VLC_CODEC_UNKNOWN },
         };
 
-        for (i = 0; i != ARRAY_SIZE(codecs); ++i)
+        // Ignore empty entries
+        if (c != p)
         {
-            if (strncasecmp(p, codecs[i].str, c - p) == 0)
+            for (i = 0; i != ARRAY_SIZE(codecs); ++i)
             {
-                fcc = codecs[i].val;
-                break;
+                if (strncasecmp(p, codecs[i].str, c - p) == 0)
+                {
+                    fcc = codecs[i].val;
+                    break;
+                }
             }
-        }
 
-        if (fcc != 0)
-            *f++ = fcc;
-        else
-            msg_Warn(aout, "Unknown codec type '%.*s'", (int)(c - p), p);
+            if (fcc != 0)
+                *f++ = fcc;
+            else
+                msg_Warn(aout, "Unknown codec type '%.*s'", (int)(c - p), p);
+        }
 
         if (*c == 0)
             break;
