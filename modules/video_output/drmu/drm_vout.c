@@ -1420,7 +1420,7 @@ static int OpenDrmVout(vlc_object_t *object)
 
     {
         char * const window_str = var_InheritString(vd, DRM_VOUT_WINDOW_NAME);
-        if (strcmp(window_str, "fullscreen") == 0) {
+        if (window_str == NULL || strcmp(window_str, "fullscreen") == 0) {
             /* Leave req_win null */
             msg_Dbg(vd, "Window: fullscreen");
         }
