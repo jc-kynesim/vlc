@@ -35,18 +35,31 @@ drm_prime_pic_ctx_copy(struct picture_context_t * src)
 static picture_context_t *
 drm_prime_picture_context_new(AVBufferRef * const buf, const void * data, AVBufferRef * const hw_frames_ctx)
 {
-    drm_prime_video_sys_t * const pctx = calloc(1, sizeof(*pctx));
+    drm_prime_video_sys_t * pctx;
 
-    if (pctx == NULL)
+    // The desc lives in buf so we must have it
+    if (buf == NULL)
+        return NULL;
+
+    if ((pctx = calloc(1, sizeof(*pctx))) == NULL)
         return NULL;
 
     pctx->cmn.copy = drm_prime_pic_ctx_copy;
     pctx->cmn.destroy = drm_prime_pic_ctx_destroy;
 
-    pctx->buf = av_buffer_ref(buf);
     pctx->desc = data;
-    pctx->hw_frames_ctx = !hw_frames_ctx ? NULL : av_buffer_ref(hw_frames_ctx);
+    if ((pctx->buf = av_buffer_ref(buf)) == NULL)
+        goto fail;
+    // hw_frames_ctx is optional
+    if (hw_frames_ctx != NULL &&
+        (pctx->hw_frames_ctx = av_buffer_ref(hw_frames_ctx)) == NULL)
+        goto fail;
+
     return &pctx->cmn;
+
+fail:
+    drm_prime_pic_ctx_destroy(&pctx->cmn);
+    return NULL;
 }
 
 int drm_prime_attach_buf_to_pic(picture_t *pic, AVFrame *frame)
@@ -55,7 +68,7 @@ int drm_prime_attach_buf_to_pic(picture_t *pic, AVFrame *frame)
         return VLC_EGENERIC;
 
     pic->context = drm_prime_picture_context_new(frame->buf[0], frame->data[0], frame->hw_frames_ctx);
-    return VLC_SUCCESS;
+    return pic->context == NULL ? VLC_ENOMEM : VLC_SUCCESS;
 }
 
 
