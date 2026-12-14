@@ -221,8 +221,10 @@ static int lavc_GetVideoFormat(decoder_t *dec, video_format_t *restrict fmt,
     {
         fmt->i_frame_rate = ctx->framerate.num;
         fmt->i_frame_rate_base = ctx->framerate.den;
+# if LIBAVCODEC_VERSION_MICRO <  100
         // for some reason libav don't thinkg framerate presents actually same thing as in ffmpeg
         fmt->i_frame_rate_base *= ticks_per_frame(ctx);
+# endif
     }
     else if (ctx->time_base.num > 0 && ctx->time_base.den > 0)
     {
