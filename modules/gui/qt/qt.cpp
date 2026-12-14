@@ -491,7 +491,7 @@ static int Open( vlc_object_t *p_this, bool isDialogProvider )
         thread = ThreadWayland;
     else
 #endif
-#if defined (QT5_HAS_X11) || defined (QT5_HAS_WAYLAND)
+#if defined (QT_HAS_X11) || defined (QT5_HAS_WAYLAND)
         return VLC_EGENERIC;
 #endif
 
