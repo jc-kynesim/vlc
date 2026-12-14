@@ -900,9 +900,11 @@ static picture_pool_t *vd_drm_pool(vout_display_t *vd, unsigned count)
         return sys->vlc_pic_pool;
     }
 
+    sys->pool_is_fb = false;
     if (sys->pool_try_fb && drmu_format_vlc_to_drm_prime(&vd->fmt, NULL) == 0) {
         if ((sys->vlc_pic_pool = make_fb_pool(vd, sys, count)) != NULL) {
             msg_Dbg(vd, "Pool allocated using dmabufs");
+            sys->pool_is_fb = true;
             return sys->vlc_pic_pool;
         }
         msg_Warn(vd, "Pool failed dmabuf allocation");
