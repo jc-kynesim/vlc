@@ -207,6 +207,8 @@ static int Control(vout_window_t *wnd, int cmd, va_list ap)
 
             if (sys->xdg_surface)
                 xdg_surface_set_window_geometry(sys->xdg_surface, 0, 0, width, height);
+            if (sys->layer_surface && width != 0 && height != 0)
+                zwlr_layer_surface_v1_set_size(sys->layer_surface, width, height);
             wl_surface_commit(wnd->handle.wl);
             break;
         }
@@ -1058,6 +1060,11 @@ static int Open(vout_window_t *wnd, const vout_window_cfg_t *cfg)
         zwlr_layer_surface_v1_add_listener(sys->layer_surface, &layer_surface_cbs, wnd);
         zwlr_layer_surface_v1_set_anchor(sys->layer_surface, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
         zwlr_layer_surface_v1_set_margin(sys->layer_surface, posY, 0, 0, posX);
+        // We are only anchored top & left so a zero size is a protocol error
+        // (invalid_size). Use the requested size (updated by SET_SIZE).
+        zwlr_layer_surface_v1_set_size(sys->layer_surface,
+                                       cfg->width != 0 ? cfg->width : 1,
+                                       cfg->height != 0 ? cfg->height : 1);
     }
     else
     {
