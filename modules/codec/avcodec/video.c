@@ -515,6 +515,21 @@ hw_set_bad(const es_format_t * const fmt)
         hw_fail = *fmt;
 }
 
+// True if the codec needs a DRM hw device context to produce DRM_PRIME
+// (e.g. hevc with a v4l2request hwaccel). Decoders that produce DRM_PRIME
+// directly (v4l2m2m) don't.
+static bool codec_wants_drm_device(const AVCodec * const p_codec)
+{
+    const AVCodecHWConfig * hw_config;
+    for (int i = 0; (hw_config = avcodec_get_hw_config(p_codec, i)) != NULL; ++i)
+    {
+        if ((hw_config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) != 0 &&
+            hw_config->device_type == AV_HWDEVICE_TYPE_DRM)
+            return true;
+    }
+    return false;
+}
+
 /*****************************************************************************
  * InitVideo: initialize the video decoder
  *****************************************************************************
@@ -673,21 +688,14 @@ static int InitVideoDecCommon( decoder_t *p_dec )
 
     // If we want DRM_PRIME then we need to create the context before Open
     // * This probably applies to anything that wants device_ctx init
+    // Failure isn't fatal: this also runs for the s/w fallback decoder (e.g.
+    // plain hevc with a DRM hwaccel) which can decode without the device -
+    // GetFormat won't then pick DRM_PRIME.
+    if (codec_wants_drm_device(p_codec))
     {
-        const AVCodecHWConfig * hw_config;
-        for (int i = 0; (hw_config = avcodec_get_hw_config(p_codec, i)) != NULL; ++i)
-        {
-            if ((hw_config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) != 0 &&
-                hw_config->device_type == AV_HWDEVICE_TYPE_DRM)
-            {
-                int err;
-                if ((err = av_hwdevice_ctx_create(&p_context->hw_device_ctx, hw_config->device_type, NULL, NULL, 0)) < 0) {
-                    msg_Dbg(p_dec, "Failed to create specified HW device: %s", av_err2str(err));
-                    goto error;
-                }
-                break;
-            }
-        }
+        int err;
+        if ((err = av_hwdevice_ctx_create(&p_context->hw_device_ctx, AV_HWDEVICE_TYPE_DRM, NULL, NULL, 0)) < 0)
+            msg_Warn(p_dec, "Failed to create DRM HW device: %s - continuing without", av_err2str(err));
     }
 
     /* ***** init this codec with special data ***** */
@@ -1981,6 +1989,15 @@ no_reuse:
         for( size_t j = 0; hwfmt == AV_PIX_FMT_NONE && pi_fmt[j] != AV_PIX_FMT_NONE; j++ )
             if( hwfmts[i] == pi_fmt[j] )
                 hwfmt = hwfmts[i];
+
+        // DRM_PRIME via a hwaccel needs the DRM device - if we failed to
+        // create it in init don't try (ffmpeg would reject it anyway)
+        if (hwfmt == AV_PIX_FMT_DRM_PRIME && p_context->hw_device_ctx == NULL &&
+            codec_wants_drm_device(p_sys->p_codec))
+        {
+            msg_Dbg(p_dec, "No DRM device - not trying DRM_PRIME");
+            continue;
+        }
 
 #ifdef HAVE_AV_PIX_FMT_RPI4
         if (hwfmt == AV_PIX_FMT_DRM_PRIME && p_context->codec_id == AV_CODEC_ID_HEVC)
