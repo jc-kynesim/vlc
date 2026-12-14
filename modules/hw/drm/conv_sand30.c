@@ -76,7 +76,13 @@ to_nv12_filter(filter_t *p_filter, picture_t *in_pic)
     frame_in->format      = AV_PIX_FMT_DRM_PRIME;
     frame_in->buf[0]      = av_buffer_ref(pctx->buf);
     frame_in->data[0]     = (uint8_t *)pctx->desc;
-    frame_in->hw_frames_ctx = av_buffer_ref(pctx->hw_frames_ctx);
+    // hw_frames_ctx is optional in the pic context - av_buffer_ref(NULL) crashes
+    frame_in->hw_frames_ctx = pctx->hw_frames_ctx == NULL ? NULL : av_buffer_ref(pctx->hw_frames_ctx);
+    if (frame_in->buf[0] == NULL ||
+        (pctx->hw_frames_ctx != NULL && frame_in->hw_frames_ctx == NULL)) {
+        msg_Err(p_filter, "Failed to ref DRM_PRIME frame buffers");
+        goto fail1;
+    }
     frame_in->width       = in_pic->format.i_width;
     frame_in->height      = in_pic->format.i_height;
     frame_in->crop_left   = in_pic->format.i_x_offset;
