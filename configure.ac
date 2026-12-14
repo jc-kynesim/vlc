@@ -4031,6 +4031,12 @@ AS_IF([test "${enable_qt}" != "no"], [
   ],[
       try_qt5="no"
   ])
+  dnl --with-qtconf without a PATH means auto and --without-qtconf means
+  dnl don't use one - neither is a path to pass to qmake
+  qtconf_auto="yes"
+  AS_CASE(["${with_qtconf}"],
+    [yes], [with_qtconf=""],
+    [no],  [with_qtconf=""; qtconf_auto="no"])
   AS_IF([test -n "${with_qtconf}"], [try_qt5="no"])
   AS_IF([test "${try_qt5}" != "no"], [
       PKG_CHECK_MODULES([QT5_X11], [Qt5X11Extras], [
@@ -4052,7 +4058,7 @@ AS_IF([test "${enable_qt}" != "no"], [
       AC_ARG_WITH([qtconf],
         AS_HELP_STRING([--with-qtconf=PATH], [location of Qt6 qt.conf file (auto)])
       )
-      AS_IF([test -z "${with_qtconf}"], [
+      AS_IF([test -z "${with_qtconf}" -a "${qtconf_auto}" = "yes"], [
         AC_MSG_CHECKING([if contribs provide target_qt.conf])
         AS_IF([test -e "${CONTRIB_DIR}/bin/target_qt.conf"], [
           with_qtconf=${CONTRIB_DIR}/bin/target_qt.conf
