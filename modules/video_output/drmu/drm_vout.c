@@ -127,6 +127,7 @@ typedef struct vout_display_sys_t {
     drmu_writeback_fb_t * pic_wbq;
     wb_display_env_t * wde;
     drmu_fb_t * wb_fb;
+    bool wb_failed;     // Writeback setup failed - don't retry
 
     drmu_plane_t * subplanes[SUBPICS_MAX];
     subpic_ent_t subpics[SUBPICS_MAX];
@@ -544,6 +545,26 @@ wb_display_done_cb(void * v, drmu_fb_t * fb)
     free(wde);
 }
 
+// Set up writeback on first use
+// Returns 0 if writeback is available
+static int
+writeback_init(vout_display_t * const vd, vout_display_sys_t * const sys)
+{
+    if (sys->pic_wbq != NULL)
+        return 0;
+    if (sys->wb_failed)
+        return -ENOTSUP;
+
+    if ((sys->wbe = drmu_writeback_env_new(sys->du)) == NULL ||
+        (sys->pic_wbq = drmu_writeback_fb_new(sys->wbe, sys->pic_pool)) == NULL) {
+        msg_Warn(vd, "Writeback unavailable: displaying without rotation");
+        drmu_writeback_env_finish(&sys->wbe);
+        sys->wb_failed = true;
+        return -ENOTSUP;
+    }
+    return 0;
+}
+
 static void vd_drm_prepare(vout_display_t *vd, picture_t *pic,
                        subpicture_t *subpicture)
 {
@@ -562,6 +583,13 @@ static void vd_drm_prepare(vout_display_t *vd, picture_t *pic,
         msg_Warn(vd, "sys->display_set != NULL");
         drmu_atomic_unref(&sys->display_set);
     }
+    // Likewise any writeback left over from a Prepare without a Display
+    if (sys->wde != NULL) {
+        msg_Warn(vd, "sys->wde != NULL");
+        wb_display_done_cb(sys->wde, NULL);
+        sys->wde = NULL;
+    }
+    drmu_fb_unref(&sys->wb_fb);
 
     // * Mode (currently) doesn't change whilst running so no need to set here
 
@@ -697,21 +725,23 @@ subpics_done:
 
     {
         unsigned int pic_rot = drmu_fb_rotation(dfb, sys->display_orientation);
-        if (!drmu_plane_rotation_valid(sys->dp, pic_rot)) {
+        const bool rot_ok = drmu_plane_rotation_valid(sys->dp, pic_rot);
+        wb_display_env_t * wde = NULL;
 
-            if (sys->wbe == NULL) {
-                sys->wbe = drmu_writeback_env_new(sys->du);
-                sys->pic_wbq = drmu_writeback_fb_new(sys->wbe, sys->pic_pool);
-            }
-
-            sys->wde = calloc(1, sizeof(*sys->wde));
-            sys->wde->display_rect = r;
-            sys->wde->dp = drmu_plane_ref(sys->dp);
-            sys->wde->da = drmu_atomic_ref(da); // Just a ref - not a copy so later adds apply
+        if (!rot_ok && writeback_init(vd, sys) == 0 &&
+            (wde = calloc(1, sizeof(*wde))) != NULL) {
+            wde->display_rect = r;
+            wde->dp = drmu_plane_ref(sys->dp);
+            wde->da = drmu_atomic_ref(da); // Just a ref - not a copy so later adds apply
+            sys->wde = wde;
             sys->wb_fb = drmu_fb_ref(dfb);
             ret = 0;
         }
         else {
+            // If the plane can't rotate and writeback isn't available then
+            // displaying unrotated is better than nothing
+            if (!rot_ok)
+                pic_rot = DRMU_ROTATION_0;
             ret = drmu_atomic_plane_add_fb(da, sys->dp, dfb, r);
             drmu_atomic_plane_add_rotation(da, sys->dp, pic_rot);
         }
