@@ -774,6 +774,29 @@ static int ffmpeg_OpenVa(decoder_t *p_dec, AVCodecContext *p_context,
     return VLC_SUCCESS;
 }
 
+// The software format of DRM_PRIME output where it differs from the codec's
+// sw_pix_fmt. On the Pi HEVC DRM_PRIME frames are in a SAND format but at
+// get_format time sw_pix_fmt is still the plain one.
+static enum PixelFormat
+drm_prime_sw_fmt(const AVCodecContext * const p_context,
+                 const enum PixelFormat hwfmt, const enum PixelFormat swfmt)
+{
+#ifdef HAVE_AV_PIX_FMT_RPI4
+    if (hwfmt == AV_PIX_FMT_DRM_PRIME && p_context->codec_id == AV_CODEC_ID_HEVC)
+    {
+        if (swfmt == AV_PIX_FMT_P010)
+            return AV_PIX_FMT_RPI4_10;
+        if (swfmt == AV_PIX_FMT_YUV420P ||
+            swfmt == AV_PIX_FMT_YUVJ420P)
+            return AV_PIX_FMT_RPI4_8;
+    }
+#else
+    VLC_UNUSED(p_context);
+    VLC_UNUSED(hwfmt);
+#endif
+    return swfmt;
+}
+
 static const enum PixelFormat hwfmts[] =
 {
 #if OPT_RPI
@@ -1940,7 +1963,8 @@ static enum PixelFormat ffmpeg_GetFormat( AVCodecContext *p_context,
      for (size_t i = 0; pi_fmt[i] != AV_PIX_FMT_NONE; i++)
         if (pi_fmt[i] == p_sys->pix_fmt)
         {
-            if (lavc_UpdateVideoFormat(p_dec, p_context, p_sys->pix_fmt, swfmt) == 0)
+            if (lavc_UpdateVideoFormat(p_dec, p_context, p_sys->pix_fmt,
+                                       drm_prime_sw_fmt(p_context, p_sys->pix_fmt, swfmt)) == 0)
             {
                 msg_Dbg(p_dec, "reusing decoder output format %d", pi_fmt[i]);
                 return p_sys->pix_fmt;
@@ -1984,7 +2008,6 @@ no_reuse:
     for( size_t i = 0; hwfmts[i] != AV_PIX_FMT_NONE; i++ )
     {
         enum PixelFormat hwfmt = AV_PIX_FMT_NONE;
-        enum PixelFormat defsw = swfmt;
 
         for( size_t j = 0; hwfmt == AV_PIX_FMT_NONE && pi_fmt[j] != AV_PIX_FMT_NONE; j++ )
             if( hwfmts[i] == pi_fmt[j] )
@@ -1999,18 +2022,8 @@ no_reuse:
             continue;
         }
 
-#ifdef HAVE_AV_PIX_FMT_RPI4
-        if (hwfmt == AV_PIX_FMT_DRM_PRIME && p_context->codec_id == AV_CODEC_ID_HEVC)
-        {
-            if (swfmt == AV_PIX_FMT_P010)
-                defsw = AV_PIX_FMT_RPI4_10;
-            if (swfmt == AV_PIX_FMT_YUV420P ||
-                swfmt == AV_PIX_FMT_YUVJ420P)
-                defsw = AV_PIX_FMT_RPI4_8;
-        }
-#endif
-
-        if (ffmpeg_OpenVa(p_dec, p_context, hwfmt, defsw, src_desc, &p_sys->sem_mt) != VLC_SUCCESS)
+        if (ffmpeg_OpenVa(p_dec, p_context, hwfmt, drm_prime_sw_fmt(p_context, hwfmt, swfmt),
+                          src_desc, &p_sys->sem_mt) != VLC_SUCCESS)
             continue;
 
         post_mt(p_sys);
