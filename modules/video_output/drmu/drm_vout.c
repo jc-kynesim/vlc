@@ -1370,8 +1370,6 @@ static int OpenDrmVout(vlc_object_t *object)
         goto fail;
     }
 
-    sys->mode_id = -1;
-
     char * mode_name = NULL;
     const char * modestr;
 
