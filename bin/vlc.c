@@ -30,7 +30,9 @@
 #endif
 
 #include <vlc/vlc.h>
-#include <malloc.h>
+#ifdef HAVE_MALLOC_H
+# include <malloc.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -128,8 +130,10 @@ int main( int i_argc, const char *ppsz_argv[] )
      *
      * Do not override a user threshold
      */
+#if defined(HAVE_MALLOPT) && defined(M_MMAP_THRESHOLD)
     if (!getenv("MALLOC_MMAP_THRESHOLD_"))
         mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+#endif
 
     /* The so-called POSIX-compliant MacOS X reportedly processes SIGPIPE even
      * if it is blocked in all thread.
