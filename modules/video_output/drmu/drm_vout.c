@@ -254,22 +254,37 @@ copy_pic_to_fixed_fb(vout_display_t * const vd, vout_display_sys_t * const sys,
         return NULL;
     }
 
-    drmu_fb_crop_frac_set(fb, drmu_rect_shl16(drmu_rect_vlc_place(&sys->dest_rect)));
-
     {
+        // dest_rect may extend beyond the display (zoom, or a window that
+        // goes off screen) so clip it to the fb and offset the source to match
+        const drmu_rect_t dest = drmu_rect_vlc_place(&sys->dest_rect);
+        const drmu_rect_t clip = drmu_rect_intersect(dest, drmu_rect_wh(sys->display_rect.width, sys->display_rect.height));
+        const uint32_t dx = (uint32_t)(clip.x - dest.x);
+        const uint32_t dy = (uint32_t)(clip.y - dest.y);
         const drmu_fmt_info_t *const f = drmu_fb_format_info_get(fb);
-        const drmu_rect_t crop = drmu_rect_shr16_rnd(drmu_fb_crop_frac(fb));
         const unsigned int bypp = (drmu_fmt_info_pixel_bits(f) + 7) / 8;
+        // It would seem more logical to use src->format than to use vd->fmt
+        // for the source rect but src->fmt doesn't have offset_x/y set (bug?)
+        drmu_rect_t src_rect = drmu_rect_vlc_format_crop(&vd->fmt);
+
+        src_rect.x += dx;
+        src_rect.y += dy;
+        src_rect.w = src_rect.w > dx ? src_rect.w - dx : 0;
+        src_rect.h = src_rect.h > dy ? src_rect.h - dy : 0;
+
+        drmu_fb_crop_frac_set(fb, drmu_rect_shl16(clip));
 
         drmu_fb_write_start(fb);
         for (i = 0; i != src->i_planes; ++i) {
-            // It would seem more logical to use src->format than to use vd->fmt
-            // for the source rect but src->fmt doesn't have offset_x/y set (bug?)
-            drmu_memcpy_rect(drmu_fb_data(fb, i), drmu_fb_pitch(fb, i),
-                             drmu_rect_div_xy(crop, drmu_fmt_info_wdiv(f, i), drmu_fmt_info_hdiv(f, i)),
-                             src->p[i].p_pixels, src->p[i].i_pitch,
-                             drmu_rect_vlc_format_crop(&vd->fmt),
-                             bypp);
+            const unsigned int wdiv = drmu_fmt_info_wdiv(f, i);
+            const unsigned int hdiv = drmu_fmt_info_hdiv(f, i);
+
+            if (clip.w != 0 && clip.h != 0 && src_rect.w != 0 && src_rect.h != 0)
+                drmu_memcpy_rect(drmu_fb_data(fb, i), drmu_fb_pitch(fb, i),
+                                 drmu_rect_div_xy(clip, wdiv, hdiv),
+                                 src->p[i].p_pixels, src->p[i].i_pitch,
+                                 drmu_rect_div_xy(src_rect, wdiv, hdiv),
+                                 bypp);
             create_box(fb, i);
         }
         drmu_fb_write_end(fb);
