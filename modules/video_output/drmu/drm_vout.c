@@ -1350,7 +1350,7 @@ static int OpenDrmVout(vlc_object_t *object)
 
             drmu_output_mode_id_set(sys->dout, sys->mode_id);
             mode = drmu_output_mode_simple_params(sys->dout);
-                msg_Info(vd, "Mode %d: %dx%d@%d.%03d %d/%d - req %dx%d@%d.%d", sys->mode_id,
+                msg_Info(vd, "Mode %d: %dx%d@%d.%03d %d/%d - req %dx%d@%d.%03d", sys->mode_id,
                         mode->width, mode->height, mode->hz_x_1000 / 1000, mode->hz_x_1000 % 1000,
                         mode->sar.num, mode->sar.den, pick.width, pick.height, pick.hz_x_1000 / 1000, pick.hz_x_1000 % 1000);
         }
