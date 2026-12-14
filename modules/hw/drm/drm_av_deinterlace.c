@@ -199,10 +199,22 @@ static picture_t * drmp_av_deinterlace(filter_t * filter, picture_t * in_pic)
         goto fail;
     }
 
+    // drm_prime_attach_buf_to_pic can leave context NULL on OOM
+    if (pctx == NULL) {
+        msg_Err(filter, "DRM_PRIME pic has no context");
+        goto fail;
+    }
+
     frame->format      = AV_PIX_FMT_DRM_PRIME;
     frame->buf[0]      = av_buffer_ref(pctx->buf);
     frame->data[0]     = (uint8_t *)pctx->desc;
-    frame->hw_frames_ctx = av_buffer_ref(pctx->hw_frames_ctx);
+    // hw_frames_ctx is optional in the pic context - av_buffer_ref(NULL) crashes
+    frame->hw_frames_ctx = pctx->hw_frames_ctx == NULL ? NULL : av_buffer_ref(pctx->hw_frames_ctx);
+    if (frame->buf[0] == NULL ||
+        (pctx->hw_frames_ctx != NULL && frame->hw_frames_ctx == NULL)) {
+        msg_Err(filter, "Failed to ref DRM_PRIME frame buffers");
+        goto fail;
+    }
     frame->width       = in_pic->format.i_width;
     frame->height      = in_pic->format.i_height;
     frame->crop_left   = in_pic->format.i_x_offset;
