@@ -148,7 +148,7 @@ static inline unsigned int ticks_per_frame(const AVCodecContext *ctx)
 #if LIBAVCODEC_VERSION_CHECK( 60, 12, 100 )
     return ctx->codec_descriptor->props & AV_CODEC_PROP_FIELDS ? 2 : 1;
 #else
-    return = MAX(1, ctx->ticks_per_frame);
+    return __MAX(1, ctx->ticks_per_frame);
 #endif
 }
 
