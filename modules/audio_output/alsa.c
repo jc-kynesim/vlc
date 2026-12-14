@@ -441,9 +441,6 @@ static int Start (audio_output_t *aout, audio_sample_format_t *restrict fmt)
     snd_pcm_format_t pcm_format; /* ALSA sample format */
     unsigned channels;
     int passthrough = PASSTHROUGH_NONE;
-    snd_pcm_uframes_t periodSizeMax;
-    snd_pcm_uframes_t periodSize;
-    snd_pcm_uframes_t bufferSize;
     unsigned int req_rate = fmt->i_rate;
     unsigned int req_aes3 = IEC958_AES3_CON_FS_NOTID;
     vlc_fourcc_t req_format = fmt->i_format;
@@ -720,13 +717,17 @@ static int Start (audio_output_t *aout, audio_sample_format_t *restrict fmt)
         goto error;
     }
 
-    bufferSize    = req_rate / 10;  // 100ms - bigger than this & truehd goes unhappy?
-    periodSize    = bufferSize / 4;
-    periodSizeMax = bufferSize / 3;
-    snd_pcm_hw_params_set_period_size_max(pcm, hw, &periodSizeMax, NULL);
+    // Constrain buffer & period for passthrough otherwise it seems to become unhappy
+    if (passthrough != PASSTHROUGH_NONE)
+    {
+        snd_pcm_uframes_t bufferSize    = req_rate / 10;  // 100ms - bigger than this & truehd goes unhappy?
+        snd_pcm_uframes_t periodSize    = bufferSize / 4;
+        snd_pcm_uframes_t periodSizeMax = bufferSize / 3;
 
-    snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &bufferSize);
-    snd_pcm_hw_params_set_period_size_near(pcm, hw, &periodSize, NULL);
+        snd_pcm_hw_params_set_period_size_max(pcm, hw, &periodSizeMax, NULL);
+        snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &bufferSize);
+        snd_pcm_hw_params_set_period_size_near(pcm, hw, &periodSize, NULL);
+    }
 #if 1 /* work-around for period-long latency outputs (e.g. PulseAudio): */
     param = AOUT_MIN_PREPARE_TIME;
     val = snd_pcm_hw_params_set_period_time_near (pcm, hw, &param, NULL);
